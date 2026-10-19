@@ -9,6 +9,7 @@
 | Datei | Beschreibung |
 |-------|-------------|
 | `whisper-dictate.py` | Diktiertool: Sprache zu Text via Hotkey, laeuft als Tray-Icon |
+| `post_processor.py` | SmartPostProcessor: Умная SLM-постобработка (Qwen2.5/MiniCPM, убирает заикания, оговорки, ставит '?', фиксит IT-термины) |
 | `whisper-dictate.bat` | Starter fuer whisper-dictate (ruft `pythonw` auf, pfadunabhaengig via `%~dp0`) |
 | `whisper-restart.bat` | Beendet laufende Instanz und startet neu (kill + wait + start) |
 | `whisper-transcribe.py` | Audiodatei zu Text (CLI-Tool, kein Hotkey) |

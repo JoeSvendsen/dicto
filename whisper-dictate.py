@@ -14,6 +14,9 @@ import os
 import ctypes
 from ctypes import wintypes
 
+# Skript-Verzeichnis als Arbeitsverzeichnis setzen (fuer relative Pfade und Silero)
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
 # Single-Instance: Windows Mutex verhindert Doppelstart
 _mutex = ctypes.windll.kernel32.CreateMutexW(None, True, "WhisperDiktiertool_Mutex")
 if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
@@ -33,6 +36,9 @@ for _lib in ("cublas", "cudnn"):
 if _dll_dirs:
     os.environ["PATH"] = os.pathsep.join(_dll_dirs) + os.pathsep + os.environ.get("PATH", "")
 
+# D-01: Предотвращение фрагментации VRAM в PyTorch
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
 import time
 import math
 import re
@@ -46,16 +52,39 @@ import subprocess
 import pystray
 from PIL import Image, ImageDraw, ImageFilter
 import winsound
+import asr_engines
+import post_processor as pp_module
+
+# Глобальный перехватчик исключений для всех потоков
+def _global_exception_handler(exctype, value, tb):
+    import traceback
+    try:
+        log_path = os.path.join(os.path.dirname(__file__), "whisper-error.log")
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"\n[CRASH {time.strftime('%Y-%m-%d %H:%M:%S')}]\n")
+            traceback.print_exception(exctype, value, tb, file=f)
+    except Exception:
+        pass
+    sys.__excepthook__(exctype, value, tb)
+
+sys.excepthook = _global_exception_handler
+if hasattr(threading, "excepthook"):
+    def _thread_exception_handler(args):
+        _global_exception_handler(args.exc_type, args.exc_value, args.exc_traceback)
+    threading.excepthook = _thread_exception_handler
 
 # ============================================================
 # KONFIGURATION - Hier anpassen
 # ============================================================
 HOTKEY = "ctrl+alt+d"
+ENGINE_SWITCH_HOTKEY = "ctrl+alt+e"
+DEFAULT_ENGINE = "whisper"
 SAMPLE_RATE = 16000      # Whisper erwartet 16kHz
 MODEL_SIZE = "large-v3-turbo"  # Schneller (~3-5s statt ~12-16s), gute Qualitaet
 NO_SPEECH_THRESHOLD = None  # Deaktiviert (no_speech_prob ist bei Deutsch unzuverlaessig)
 DEBUG_TRANSCRIPTION = True   # Segment-Details ins History-Log schreiben
 SHORT_TEXT_MAX_WORDS = 3     # Bei <= N Woertern: trailing Punkt entfernen
+PAUSE_PERIOD_THRESHOLD = 0.40  # Pause >= N Sekunden zwischen Segmenten -> Satzende (Punkt setzen)
 
 # Fachbegriffe die Whisper korrekt erkennen soll (biased den Decoder, kein Performance-Impact)
 INITIAL_PROMPT = "CLAUDE.md, Whisper, faster-whisper, Python, CUDA, RTX 4060, committe, pushe, Punkt, YOLO, TryoTrix, CMD, committen, pushen, Commit, Push"
@@ -63,14 +92,15 @@ INITIAL_PROMPT = "CLAUDE.md, Whisper, faster-whisper, Python, CUDA, RTX 4060, co
 # Gesprochene Satzzeichen → echte Zeichen (Regex-Pattern, case-insensitive)
 # Kommas/Leerzeichen vor und nach dem Wort werden mit-konsumiert
 SPOKEN_PUNCTUATION = {
-    r'[,\s]*[-–]?\s*Doppelpunkt[,\s]*': ': ',
-    r'[,\s]*[-–]?\s*Semikolon[,\s]*': '; ',
-    r'[,\s]*[-–]?\s*Ausrufezeichen': '!',
-    r'[,\s]*[-–]?\s*Fragezeichen': '?',
-    r'[,\s]*[-–]?\s*Gedankenstrich[,\s]*': ' - ',
-    r'[,\s]*[-–]?\s*(?:Schrägstrich|Slash)[,\s]*': '/',
-    r'[,\s]*[-–]?\s*Anführungszeichen[,\s]*': '"',
-    r'[,\s]*[-–]?\s*Punkt': '.',
+    r'[,\s]*[-–]?\s*(?:двоеточие|doppelpunkt)[,\s]*': ': ',
+    r'[,\s]*[-–]?\s*(?:точка с запятой|semikolon)[,\s]*': '; ',
+    r'[,\s]*[-–]?\s*(?:восклицательный знак|ausrufezeichen)': '!',
+    r'[,\s]*[-–]?\s*(?:вопросительный знак|fragezeichen)': '?',
+    r'[,\s]*[-–]?\s*(?:тире|дефис|gedankenstrich)[,\s]*': ' - ',
+    r'[,\s]*[-–]?\s*(?:косая черта|сляш|slash|schrägstrich)[,\s]*': '/',
+    r'[,\s]*[-–]?\s*(?:кавычки|anführungszeichen)[,\s]*': '"',
+    r'[,\s]*[-–]?\s*(?:точка|punkt)': '.',
+    r'[,\s]*[-–]?\s*(?:запятая|komma)': ', ',
 }
 
 # Wortkorrekturen: Whisper-Fehlerkennungen → richtige Schreibweise (Regex, case-insensitive)
@@ -85,6 +115,18 @@ WORD_CORRECTIONS = {
 
 # Bekannte Whisper-Halluzinationen bei Stille (lowercase fuer Vergleich)
 HALLUCINATION_PHRASES = {
+    # Русские галлюцинации
+    "редактор субтитров н.закомолдина",
+    "редактор субтитров н. закомолдина",
+    "редактор субтитров",
+    "н.закомолдина",
+    "н. закомолдина",
+    "[музыка]",
+    "музыка",
+    "субтитры",
+    "подписчики",
+    "продолжение следует",
+    # Немецкие
     "untertitelung von zdf",
     "untertitel von zdf",
     "untertitelung des zdf",
@@ -116,10 +158,13 @@ audio_chunks = []
 audio_overflow_count = 0
 audio_level = 0.0  # RMS-Pegel 0.0-1.0, wird in audio_callback aktualisiert
 model = None
+engine_mgr = None
+current_engine = "whisper"
 stream = None
 target_window = None
 tray_icon = None
 calm_mode = False  # True = statisches Mic-Icon statt Electric Border
+post_processor = None  # Инстанс SmartPostProcessor (D-01..D-08)
 _dashboard_toggle = threading.Event()  # Signal von Tray (Links-Klick) an tkinter-Thread
 
 
@@ -231,6 +276,15 @@ def play_stop_sound():
     winsound.Beep(500, 100)
 
 
+def play_engine_switch_sound():
+    """Aufsteigender Doppelton beim Umschalten des ASR-Engines."""
+    try:
+        winsound.Beep(700, 70)
+        winsound.Beep(1050, 90)
+    except Exception:
+        pass
+
+
 def play_ready_sound():
     """Sanfter Ready-Chime nach Modell-Laden (nur beim Start)."""
     try:
@@ -270,11 +324,63 @@ def filter_hallucinations(segments):
             continue
         if DEBUG_TRANSCRIPTION:
             debug_lines.append(f"  KEEP (no_speech={no_speech:.2f}): {text}")
-        filtered.append(text)
+        filtered.append(seg)
     # Debug-Info ins Log schreiben
     if DEBUG_TRANSCRIPTION and debug_lines:
         append_to_history("[DEBUG] Segmente:\n" + "\n".join(debug_lines))
     return filtered
+
+
+def process_segments_and_punctuation(valid_segments, audio_data=None):
+    """Intelligente Zusammenfuehrung von Segmenten mit Pausenerkennung, Punktsetzung und Laya-Hook."""
+    if not valid_segments:
+        return ""
+
+    formatted_parts = []
+    for i, seg in enumerate(valid_segments):
+        seg_text = seg.text.strip()
+        if not seg_text:
+            continue
+
+        # Pruefe Pause zum naechsten Segment
+        is_long_pause = False
+        if i < len(valid_segments) - 1:
+            pause_sec = valid_segments[i + 1].start - seg.end
+            if pause_sec >= PAUSE_PERIOD_THRESHOLD:
+                is_long_pause = True
+
+        # Falls Pause vorliegt oder es das letzte Segment ist: Satzzeichen ergaenzen
+        is_end_of_thought = is_long_pause or (i == len(valid_segments) - 1)
+        if is_end_of_thought and seg_text[-1] not in ".?!;:":
+            # ========================================================
+            # LAYA DECISION ENGINE HOOK (Optional: Intent / Modalitaet)
+            # In Phase 2 kann hier Laya in <35ms entscheiden:
+            #   is_question = laya_model.predict(seg_text, "question")
+            #   seg_text += "?" if is_question else "."
+            # ========================================================
+            seg_text += "."
+
+        formatted_parts.append(seg_text)
+
+    # Zusammenfuegen
+    raw_text = " ".join(formatted_parts).strip()
+
+    # Nach . ! ? naechsten Buchstaben grossschreiben (falls Whisper klein beginnt)
+    raw_text = re.sub(
+        r'([.!?]\s+)([a-zа-яё])',
+        lambda m: m.group(1) + m.group(2).upper(),
+        raw_text
+    )
+
+    # Erste Buchstabe des gesamten Textes immer gross
+    if raw_text and raw_text[0].islower():
+        raw_text = raw_text[0].upper() + raw_text[1:]
+
+    # Gesprochene Satzzeichen, Wortkorrekturen und Trailing-Period
+    text = apply_spoken_punctuation(raw_text)
+    text = apply_word_corrections(text)
+    text = remove_trailing_period(text)
+    return text.strip()
 
 
 def apply_spoken_punctuation(text):
@@ -312,27 +418,147 @@ def append_to_history(text, duration=0):
         pass
 
 
-def load_config():
-    """Config aus whisper-config.json laden. Gibt Defaults zurueck falls nicht vorhanden."""
-    global calm_mode
-    config_path = os.path.join(os.path.dirname(__file__), "whisper-config.json")
+CONFIG_PATH = os.path.join(os.path.dirname(__file__), "whisper-config.json")
+
+
+def load_config() -> dict:
+    """Config aus whisper-config.json laden. Gibt Defaults zurueck falls nicht vorhanden (D-06: Preserve Merge)."""
+    global calm_mode, current_engine
+    defaults = {
+        "calm_mode": False,
+        "engine": "whisper",
+        "smart_post_processing": {
+            "enabled": True,
+            "model": "qwen2.5-0.5b",
+            "model_path": "models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            "backend": "llama_cpp",
+            "timeout_sec": 2.5,
+            "temperature": 0.1,
+            "n_ctx": 1024,
+            "min_overlap_ratio": 0.40
+        }
+    }
+    if not os.path.exists(CONFIG_PATH):
+        calm_mode = defaults["calm_mode"]
+        current_engine = defaults["engine"]
+        return defaults
     try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            config = json.load(f)
-        calm_mode = config.get("calm_mode", False)
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            user_cfg = json.load(f)
+        for k, v in defaults.items():
+            if k not in user_cfg:
+                user_cfg[k] = v
+            elif isinstance(v, dict) and isinstance(user_cfg[k], dict):
+                for sub_k, sub_v in v.items():
+                    if sub_k not in user_cfg[k]:
+                        user_cfg[k][sub_k] = sub_v
+        calm_mode = user_cfg.get("calm_mode", False)
+        current_engine = user_cfg.get("engine", "whisper")
+        if current_engine not in ("whisper", "gigaam"):
+            current_engine = "whisper"
+        return user_cfg
+    except Exception:
+        calm_mode = defaults["calm_mode"]
+        current_engine = defaults["engine"]
+        return defaults
+
+
+def save_config(updates: dict = None):
+    """
+    Неразрушающее сохранение настроек: объединяет обновления с текущим файлом,
+    сохраняя все неизвестные и вложенные ключи (D-06).
+    """
+    cfg = load_config()
+    if updates:
+        for k, v in updates.items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+    else:
+        cfg["calm_mode"] = calm_mode
+        cfg["engine"] = current_engine
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
     except Exception:
         pass
 
 
-def save_config():
-    """Aktuelle Config in whisper-config.json speichern."""
-    config_path = os.path.join(os.path.dirname(__file__), "whisper-config.json")
+def get_engine_display_name():
+    """Benutzerfreundlicher Name des aktuellen ASR-Engines."""
+    return "Whisper (OpenAI)" if current_engine == "whisper" else "GigaAM (Сбер + Silero)"
+
+
+def update_tray_status_ready():
+    """Tray-Status auf 'Bereit' mit aktuellem Engine-Tag aktualisieren."""
+    eng_tag = "Whisper" if current_engine == "whisper" else "GigaAM"
+    update_tray(f"Bereit [{eng_tag}] (CTRL+ALT+D)", create_icon_idle())
+
+
+def build_tray_menu():
+    """Kontextmenue fuer das System-Tray-Icon."""
+    return pystray.Menu(
+        pystray.MenuItem("Панель управления (Dashboard)", on_activate, default=True),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(
+            "Движок: Whisper (OpenAI)",
+            lambda icon, item: threading.Thread(target=switch_engine, args=("whisper",), daemon=True).start(),
+            checked=lambda item: current_engine == "whisper",
+            radio=True,
+        ),
+        pystray.MenuItem(
+            "Движок: GigaAM (Сбер + Silero)",
+            lambda icon, item: threading.Thread(target=switch_engine, args=("gigaam",), daemon=True).start(),
+            checked=lambda item: current_engine == "gigaam",
+            radio=True,
+        ),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Спокойный режим (Calm Mode)", on_toggle_calm, checked=lambda item: calm_mode),
+        pystray.MenuItem("Перезапустить", on_restart),
+        pystray.MenuItem("Выход", on_quit),
+    )
+
+
+_switch_lock = threading.Lock()
+
+
+def switch_engine(engine_name: str, show_sound=True):
+    """Dynamisches Umschalten des ASR-Engines (whisper <-> gigaam) mit VRAM-Bereinigung."""
+    global current_engine, engine_mgr, model
+    if engine_mgr is None:
+        return
+    if current_engine == engine_name and engine_mgr.get_current_engine().is_loaded:
+        return
+
+    # Защита от параллельных кликов
+    if not _switch_lock.acquire(blocking=False):
+        return
+
     try:
-        config = {"calm_mode": calm_mode}
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(config, f)
-    except Exception:
-        pass
+        try:
+            update_tray(f"Lade {engine_name.upper()}...", create_icon_loading())
+        except Exception:
+            pass
+
+        t0 = time.time()
+        engine_mgr.set_engine(engine_name)
+        current_engine = engine_name
+        model = engine_mgr.get_current_engine()
+        save_config()
+        elapsed = time.time() - t0
+        append_to_history(f"[ENGINE] Активный движок переключен на: {current_engine.upper()} за {elapsed:.2f}s")
+        if show_sound:
+            play_engine_switch_sound()
+        update_tray_status_ready()
+    except Exception as e:
+        append_to_history(f"[FEHLER] Fehler beim Umschalten auf {engine_name}: {e}")
+        try:
+            update_tray_status_ready()
+        except Exception:
+            pass
+    finally:
+        _switch_lock.release()
 
 
 def ensure_autostart():
@@ -409,468 +635,168 @@ def get_monitors():
 
 
 class RecordingOverlay:
-    """Mikrofon-Icon mit Electric Border Effect (pre-gerendert) + roter Balken."""
+    """Полупрозрачная черная капсула внизу экрана с зеленым эквалайзером."""
 
-    BAR_HEIGHT = 8
-    DISPLAY_SIZE = 160   # Fenster-Groesse (Mic 100px + Platz fuer Electric Border + Glow)
-    RENDER_SIZE = 320    # 2x Supersampling
-    MIC_DISPLAY = 100    # Mic-Icon Anzeige-Groesse
-    TRANS_COLOR = (1, 1, 1)  # RGB fuer Transparenz
-    NUM_FRAMES = 90      # 3s Animation-Loop bei 30fps
+    CAPSULE_WIDTH = 220
+    CAPSULE_HEIGHT = 48
+    TRANS_COLOR = (1, 1, 1)  # RGB для прозрачности (будет #010101)
 
     def __init__(self):
         self.root = None
-        self._windows = []
+        self._windows = []  # Сохраняем пустым для совместимости
         self._orb_win = None
-        self._orb_label = None
-        self._orb_photo = None
-        self._mic_rgba = None       # Vorgerendertes Mic-Icon (RGBA, Render-Groesse)
-        self._frames = None         # Liste von pre-gerenderten RGB Frames
-        self._frames_ready = False  # True wenn Pre-Rendering abgeschlossen
-        self._static_frame = None   # Fallback-Frame (nur Mic, keine Electric Border)
+        self.canvas = None
+        self.bars = []
         self._visible = False
-        self._t0 = 0
         self._dashboard_win = None
         self._dashboard_visible = False
 
-    def _create_mic_icon(self):
-        """Original Mikrofon-Icon als RGBA, 8x Supersampling fuer glatte Raender.
-
-        Rendert bei 800x800 und skaliert auf Render-Groesse (200x200).
-        Identisches Design wie das bisherige Icon (roter Gradient-Kreis, weisses Mic).
-        """
-        hs = 800
-        img = Image.new("RGBA", (hs, hs), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(img)
-        cx = 400
-
-        # --- Kreis: Smooth Gradient (viele Stufen) ---
-        r_outer = 400  # Volle Groesse, fuellt Icon-Bounding-Box komplett
-        steps = 40
-        for i in range(steps):
-            t = i / (steps - 1)
-            inset = int(16 + t * 176)
-            r = int(205 + t * 34)
-            g = int(45 + t * 23)
-            b = int(45 + t * 23)
-            draw.ellipse([cx - r_outer + inset, cx - r_outer + inset,
-                          cx + r_outer - inset, cx + r_outer - inset],
-                         fill=(r, g, b))
-
-        # --- Glossy Highlight (obere Haelfte, subtil) ---
-        highlight = Image.new("RGBA", (hs, hs), (0, 0, 0, 0))
-        hdraw = ImageDraw.Draw(highlight)
-        hdraw.ellipse([160, 72, hs - 160, cx + 20], fill=(255, 255, 255, 30))
-        img = Image.alpha_composite(img, highlight)
-        draw = ImageDraw.Draw(img)
-
-        # --- Mikrofon ---
-        w = (255, 255, 255)
-
-        # Schatten
-        sh = Image.new("RGBA", (hs, hs), (0, 0, 0, 0))
-        shd = ImageDraw.Draw(sh)
-        o = 10
-        sc = (120, 25, 25, 100)
-        shd.rounded_rectangle([cx-76+o, 176+o, cx+76+o, 432+o], radius=76, fill=sc)
-        shd.arc([cx-136+o, 352+o, cx+136+o, 544+o], 0, 180, fill=sc, width=24)
-        shd.line([cx+o, 544+o, cx+o, 600+o], fill=sc, width=24)
-        shd.rounded_rectangle([cx-68+o, 588+o, cx+68+o, 616+o], radius=14, fill=sc)
-        img = Image.alpha_composite(img, sh)
-        draw = ImageDraw.Draw(img)
-
-        # Kapsel
-        draw.rounded_rectangle([cx-76, 176, cx+76, 432], radius=76, fill=w)
-        # U-Halterung
-        draw.arc([cx-136, 352, cx+136, 544], 0, 180, fill=w, width=24)
-        # Stiel
-        draw.line([cx, 544, cx, 600], fill=w, width=24)
-        # Basis
-        draw.rounded_rectangle([cx-68, 588, cx+68, 616], radius=14, fill=w)
-
-        # Resize auf Render-Groesse (200x200 bei 320x320 Frame)
-        target = int(self.MIC_DISPLAY * self.RENDER_SIZE / self.DISPLAY_SIZE)
-        return img.resize((target, target), Image.LANCZOS)
-
-    def _generate_noise_texture(self, size, seed):
-        """Multi-Oktaven Rausch-Textur (size x size) fuer Pixel-Displacement.
-
-        Erzeugt smooth, turbulenz-aehnliches Noise-Feld mit 5 Oktaven.
-        Verwendet nur numpy + PIL (keine externen Noise-Libraries).
-        """
-        rng = np.random.default_rng(seed)
-        result = np.zeros((size, size), dtype=np.float32)
-        for octave in range(5):
-            grid_size = 4 * (2 ** octave)  # 4, 8, 16, 32, 64
-            if grid_size >= size:
-                break
-            amp = 1.0 / (1 + octave * 0.7)
-            grid = rng.uniform(-1, 1, (grid_size, grid_size)).astype(np.float32)
-            grid_img = Image.fromarray(((grid + 1) * 127.5).astype(np.uint8), mode='L')
-            smooth = np.array(grid_img.resize((size, size), Image.BICUBIC)).astype(np.float32)
-            result += amp * (smooth / 127.5 - 1.0)
-        max_val = np.abs(result).max()
-        if max_val > 0:
-            result /= max_val
-        return result
-
-    def _apply_displacement(self, img_arr, dx, dy):
-        """2D Pixel-Displacement mit bilinearer Interpolation (pure numpy).
-
-        Verschiebt jeden Pixel des Bildes unabhaengig basierend auf dx/dy Feldern.
-        Dies simuliert SVG feDisplacementMap: der Ring wird pro Pixel verzerrt,
-        nicht als Ganzes verschoben (wie bei der Polyline-Methode).
-        """
-        h, w = img_arr.shape[:2]
-        ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
-
-        src_x = np.clip(xs + dx, 0, w - 1)
-        src_y = np.clip(ys + dy, 0, h - 1)
-
-        x0 = np.floor(src_x).astype(int)
-        y0 = np.floor(src_y).astype(int)
-        x1 = np.minimum(x0 + 1, w - 1)
-        y1 = np.minimum(y0 + 1, h - 1)
-
-        fx = (src_x - x0)[:, :, np.newaxis]
-        fy = (src_y - y0)[:, :, np.newaxis]
-
-        result = (
-            img_arr[y0, x0] * (1 - fx) * (1 - fy) +
-            img_arr[y1, x0] * (1 - fx) * fy +
-            img_arr[y0, x1] * fx * (1 - fy) +
-            img_arr[y1, x1] * fx * fy
-        )
-        return np.clip(result, 0, 255).astype(np.uint8)
-
-    def _make_display_frame(self, frame_rgba):
-        """RGBA Frame (RENDER_SIZE) zu RGB (DISPLAY_SIZE) mit Transparenz konvertieren.
-
-        Composited gegen Dunkelrot statt Schwarz/(1,1,1), damit halbtransparente
-        Glow-Randpixel als dunkles Rot erscheinen statt als fast-Schwarz.
-        """
-        img = frame_rgba.resize((self.DISPLAY_SIZE, self.DISPLAY_SIZE), Image.LANCZOS)
-        tc = self.TRANS_COLOR
-        # Gegen Dunkelrot compositen (halbtransparente Pixel → dunkles Rot statt Schwarz)
-        comp_bg = Image.new("RGBA", (self.DISPLAY_SIZE, self.DISPLAY_SIZE), (80, 15, 15, 255))
-        composited = Image.alpha_composite(comp_bg, img)
-        alpha = img.split()[3]
-        mask = alpha.point(lambda x: 255 if x > 6 else 0)
-        rgb = Image.new("RGB", (self.DISPLAY_SIZE, self.DISPLAY_SIZE), tc)
-        rgb.paste(composited.convert("RGB"), mask=mask)
-        return rgb
-
-    def _prerender_frames(self):
-        """Electric Border Frames vorrendern (optimiert).
-
-        Alle Blur-Layer werden VOR dem Loop zu 2 Composite-Bildern zusammengefuegt.
-        Pro Frame nur 2 Displacement-Ops (statt 6) und 0 Blur-Ops (statt 6+).
-        """
-        t0 = time.time()
-        rs = self.RENDER_SIZE  # 320
-        cx = rs // 2  # 160
-
-        mic_r = int(self.MIC_DISPLAY / 2 * rs / self.DISPLAY_SIZE)
-        border_r = mic_r + 1   # Ring sitzt direkt am Mic-Rand (fast kein Gap)
-        outer_r = border_r + 18
-
-        # --- Fill-Disc: Roter Hintergrund bis unter alle Rings ---
-        # Deckt den gesamten Bereich hinter den Rings ab, auch bei max. Displacement.
-        # Farbe passend zum Mic-Aussen-Gradient (205, 45, 45).
-        fill_disc = Image.new("RGBA", (rs, rs), (0, 0, 0, 0))
-        fill_r = outer_r + 20  # Grosszuegig bis weit unter den Outer Ring
-        ImageDraw.Draw(fill_disc).ellipse(
-            [cx - fill_r, cx - fill_r, cx + fill_r, cx + fill_r],
-            fill=(200, 42, 42, 255))
-        fill_disc = fill_disc.filter(ImageFilter.GaussianBlur(radius=8))
-
-        # --- Ring-Layer zeichnen ---
-        ring_core = Image.new("RGBA", (rs, rs), (0, 0, 0, 0))
-        ImageDraw.Draw(ring_core).ellipse(
-            [cx - border_r, cx - border_r, cx + border_r, cx + border_r],
-            outline=(255, 235, 220, 245), width=3)
-
-        ring_sharp = Image.new("RGBA", (rs, rs), (0, 0, 0, 0))
-        ImageDraw.Draw(ring_sharp).ellipse(
-            [cx - border_r, cx - border_r, cx + border_r, cx + border_r],
-            outline=(255, 120, 80, 220), width=5)
-
-        ring_glow = Image.new("RGBA", (rs, rs), (0, 0, 0, 0))
-        ImageDraw.Draw(ring_glow).ellipse(
-            [cx - border_r, cx - border_r, cx + border_r, cx + border_r],
-            outline=(239, 68, 68, 200), width=14)
-
-        ring_ambient = Image.new("RGBA", (rs, rs), (0, 0, 0, 0))
-        ImageDraw.Draw(ring_ambient).ellipse(
-            [cx - border_r, cx - border_r, cx + border_r, cx + border_r],
-            outline=(239, 50, 50, 160), width=22)
-
-        ring_outer = Image.new("RGBA", (rs, rs), (0, 0, 0, 0))
-        ImageDraw.Draw(ring_outer).ellipse(
-            [cx - outer_r, cx - outer_r, cx + outer_r, cx + outer_r],
-            outline=(255, 100, 80, 140), width=2)
-
-        ring_outer_glow = Image.new("RGBA", (rs, rs), (0, 0, 0, 0))
-        ImageDraw.Draw(ring_outer_glow).ellipse(
-            [cx - outer_r, cx - outer_r, cx + outer_r, cx + outer_r],
-            outline=(239, 60, 60, 120), width=8)
-
-        # --- Pre-Composite: Alle Layer VOR dem Loop zusammenfuegen + blurren ---
-        # Inner Composite (6 Layer → 1 Bild, nur 1 Displacement pro Frame)
-        inner = Image.new("RGBA", (rs, rs), (0, 0, 0, 0))
-        inner = Image.alpha_composite(inner, ring_ambient.filter(ImageFilter.GaussianBlur(radius=20)))
-        inner = Image.alpha_composite(inner, ring_glow.filter(ImageFilter.GaussianBlur(radius=10)))
-        inner = Image.alpha_composite(inner, ring_glow.filter(ImageFilter.GaussianBlur(radius=4)))
-        inner = Image.alpha_composite(inner, ring_glow.filter(ImageFilter.GaussianBlur(radius=2)))
-        inner = Image.alpha_composite(inner, ring_sharp)
-        inner = Image.alpha_composite(inner, ring_core)
-        inner_arr = np.array(inner).astype(np.float32)
-
-        # Outer Composite (2 Layer → 1 Bild, nur 1 Displacement pro Frame)
-        outer = Image.new("RGBA", (rs, rs), (0, 0, 0, 0))
-        outer = Image.alpha_composite(outer, ring_outer_glow.filter(ImageFilter.GaussianBlur(radius=8)))
-        outer = Image.alpha_composite(outer, ring_outer)
-        outer_arr = np.array(outer).astype(np.float32)
-
-        # --- Noise-Texturen ---
-        pad = 100
-        tex_size = rs + pad * 2  # 520
-        noise_tex_x = self._generate_noise_texture(tex_size, seed=42)
-        noise_tex_y = self._generate_noise_texture(tex_size, seed=137)
-        noise_tex_x2 = self._generate_noise_texture(tex_size, seed=73)
-        noise_tex_y2 = self._generate_noise_texture(tex_size, seed=211)
-
-        disp_scale = 15.0
-        disp_scale_outer = 10.0
-        pan_radius = 60
-
-        frames = []
-
-        for fi in range(self.NUM_FRAMES):
-            t = fi / self.NUM_FRAMES * 2 * math.pi
-
-            # Breathing Pulse (2 Pulse pro 3s Loop)
-            breath = 0.85 + 0.15 * math.sin(t * 2)
-
-            # Core-Flash: 3 kurze Blitze pro Loop
-            flash = 0.0
-            for flash_phase in [1.05, 3.14, 5.24]:
-                dist = abs(t - flash_phase)
-                if dist > math.pi:
-                    dist = 2 * math.pi - dist
-                if dist < 0.3:
-                    flash = max(flash, 1.0 - dist / 0.3)
-
-            # --- Inner Displacement ---
-            ox = int(pad + pan_radius * math.cos(t))
-            oy = int(pad + pan_radius * math.sin(t))
-            dx = noise_tex_x[oy:oy+rs, ox:ox+rs] * disp_scale
-
-            ox2 = int(pad + pan_radius * math.cos(2*t + 1.5))
-            oy2 = int(pad + pan_radius * math.sin(t + 0.8))
-            dy = noise_tex_y[oy2:oy2+rs, ox2:ox2+rs] * disp_scale
-
-            # --- Outer Displacement ---
-            oxa = int(pad + pan_radius * 0.7 * math.cos(t * 0.7 + 2.0))
-            oya = int(pad + pan_radius * 0.7 * math.sin(t * 0.7))
-            dx_out = noise_tex_x2[oya:oya+rs, oxa:oxa+rs] * disp_scale_outer
-
-            oxb = int(pad + pan_radius * 0.7 * math.cos(t * 1.3 + 1.0))
-            oyb = int(pad + pan_radius * 0.7 * math.sin(t * 0.9 + 0.5))
-            dy_out = noise_tex_y2[oyb:oyb+rs, oxb:oxb+rs] * disp_scale_outer
-
-            # 2 Displacements (statt 6)
-            disp_inner = self._apply_displacement(inner_arr, dx, dy)
-            disp_outer = self._apply_displacement(outer_arr, dx_out, dy_out)
-
-            # Breathing: Alpha des inneren Composites modulieren
-            if breath < 1.0:
-                disp_inner[:, :, 3] = (disp_inner[:, :, 3].astype(np.float32) * breath).astype(np.uint8)
-
-            # Frame zusammensetzen: Fill-Disc → Electric Rings → Mic
-            frame = Image.new("RGBA", (rs, rs), (0, 0, 0, 0))
-            frame = Image.alpha_composite(frame, fill_disc)  # Gap fuellen
-            frame = Image.alpha_composite(frame, Image.fromarray(disp_outer, mode="RGBA"))
-            frame = Image.alpha_composite(frame, Image.fromarray(disp_inner, mode="RGBA"))
-
-            # Core-Flash: Helligkeit kurz erhoehen
-            if flash > 0:
-                frame_arr = np.array(frame)
-                boost = 1.0 + flash * 0.35
-                frame_arr[:, :, :3] = np.minimum(255,
-                    (frame_arr[:, :, :3].astype(np.float32) * boost)).astype(np.uint8)
-                frame = Image.fromarray(frame_arr, mode="RGBA")
-
-            # Mic-Icon (nicht displaced, bleibt scharf)
-            if self._mic_rgba:
-                mic_rs = self._mic_rgba.size[0]
-                offset = cx - mic_rs // 2
-                frame.paste(self._mic_rgba, (offset, offset), self._mic_rgba)
-
-            frames.append(self._make_display_frame(frame))
-
-        self._frames = frames
-        self._frames_ready = True
-        duration = time.time() - t0
-        append_to_history(
-            f"[STARTUP] Electric Border vorgerendert: {self.NUM_FRAMES} Frames in {duration:.1f}s")
-
     def start(self):
-        """Overlay in eigenem Thread starten."""
+        """Запуск оверлея в отдельном потоке."""
         thread = threading.Thread(target=self._run, daemon=True)
         thread.start()
 
     def _run(self):
         import tkinter as tk
-        from PIL import ImageTk
 
         self.root = tk.Tk()
         self.root.withdraw()
 
-        # Mic-Icon vorrendern
-        self._mic_rgba = self._create_mic_icon()
-        self._t0 = time.time()
-
-        # Statisches Fallback-Frame (nur Mic-Icon mit Fill-Disc, ohne Electric Border)
-        rs = self.RENDER_SIZE
-        cx = rs // 2
-        mic_r = int(self.MIC_DISPLAY / 2 * rs / self.DISPLAY_SIZE)
-        fill_r = mic_r + 30
-        static = Image.new("RGBA", (rs, rs), (0, 0, 0, 0))
-        ImageDraw.Draw(static).ellipse(
-            [cx - fill_r, cx - fill_r, cx + fill_r, cx + fill_r],
-            fill=(185, 38, 38, 255))
-        static = static.filter(ImageFilter.GaussianBlur(radius=6))
-        if self._mic_rgba:
-            mic_rs = self._mic_rgba.size[0]
-            offset = cx - mic_rs // 2
-            static.paste(self._mic_rgba, (offset, offset), self._mic_rgba)
-        self._static_frame = self._make_display_frame(static)
-
-        # Pre-Rendering in separatem Thread starten (laeuft parallel zum Modell-Laden)
-        prerender_thread = threading.Thread(target=self._prerender_frames, daemon=True)
-        prerender_thread.start()
-
         monitors = get_monitors()
-
-        GWL_EXSTYLE = -20
-        WS_EX_TRANSPARENT = 0x20
-        WS_EX_LAYERED = 0x80000
-
-        # --- Rote Balken auf allen Monitoren ---
-        for i, (left, top, right, bottom) in enumerate(monitors):
-            win = tk.Toplevel(self.root)
-            title = f"WhisperREC_{i}"
-            win.title(title)
-            win.overrideredirect(True)
-            win.attributes("-topmost", True)
-            win.configure(bg="#ef4444")
-
-            width = right - left
-            win.geometry(f"{width}x{self.BAR_HEIGHT}+{left}+{top}")
-
-            # Click-through
-            win.update_idletasks()
-            hwnd = user32.FindWindowW(None, title)
-            if hwnd:
-                ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_TRANSPARENT)
-
-            win.withdraw()
-            self._windows.append(win)
-
-        # --- Electric Border Fenster (160x160, oben links) ---
+        primary = monitors[0] if monitors else (0, 0, 1920, 1080)
+        
+        # Создаем окно капсулы
         orb_win = tk.Toplevel(self.root)
         orb_title = "WhisperORB"
         orb_win.title(orb_title)
         orb_win.overrideredirect(True)
         orb_win.attributes("-topmost", True)
+        
+        # Прозрачный фон для кликабельности и округлости
         trans = "#{:02x}{:02x}{:02x}".format(*self.TRANS_COLOR)
         orb_win.configure(bg=trans)
         orb_win.attributes("-transparentcolor", trans)
+        # Уровень непрозрачности самой капсулы
+        orb_win.attributes("-alpha", 0.85)
 
-        primary = monitors[0] if monitors else (0, 0, 1920, 1080)
-        orb_x = primary[0] + 12
-        orb_y = primary[1] + self.BAR_HEIGHT + 8
-        orb_win.geometry(f"{self.DISPLAY_SIZE}x{self.DISPLAY_SIZE}+{orb_x}+{orb_y}")
+        # Вычисляем позицию: внизу по центру основного экрана
+        primary_width = primary[2] - primary[0]
+        primary_height = primary[3] - primary[1]
+        
+        x = primary[0] + (primary_width - self.CAPSULE_WIDTH) // 2
+        # 80px отступ снизу (чуть выше стандартной панели задач Windows)
+        y = primary[1] + primary_height - self.CAPSULE_HEIGHT - 80
+        
+        orb_win.geometry(f"{self.CAPSULE_WIDTH}x{self.CAPSULE_HEIGHT}+{x}+{y}")
 
-        # Initialer leerer Frame
-        init_img = Image.new("RGB", (self.DISPLAY_SIZE, self.DISPLAY_SIZE), self.TRANS_COLOR)
-        self._orb_photo = ImageTk.PhotoImage(init_img)
-        self._orb_label = tk.Label(orb_win, image=self._orb_photo, bg=trans, bd=0,
-                                   highlightthickness=0)
-        self._orb_label.pack()
+        # Создаем Canvas для рисования капсулы и эквалайзера
+        self.canvas = tk.Canvas(
+            orb_win,
+            width=self.CAPSULE_WIDTH,
+            height=self.CAPSULE_HEIGHT,
+            bg=trans,
+            highlightthickness=0
+        )
+        self.canvas.pack()
 
+        # Рисуем аккуратную капсулу с помощью толстой скругленной линии
+        # Внешняя граница (border)
+        self.canvas.create_line(
+            24, 24, self.CAPSULE_WIDTH - 24, 24,
+            width=50, capstyle="round", fill="#202020"
+        )
+        # Внутренняя область капсулы (полупрозрачный черный/очень темный цвет)
+        self.canvas.create_line(
+            24, 24, self.CAPSULE_WIDTH - 24, 24,
+            width=48, capstyle="round", fill="#0b0b0b"
+        )
+
+        # Создаем полосы эквалайзера (11 штук)
+        factors = [0.2, 0.4, 0.6, 0.8, 1.0, 1.1, 1.0, 0.8, 0.6, 0.4, 0.2]
+        spacing = 10
+        start_x = (self.CAPSULE_WIDTH // 2) - ((len(factors) - 1) * spacing) // 2
+        
+        self.bars = []
+        for i, factor in enumerate(factors):
+            bx = start_x + i * spacing
+            # Начальные линии минимальной высоты
+            line_id = self.canvas.create_line(
+                bx, 24 - 3, bx, 24 + 3,
+                width=4, capstyle="round", fill="#00ff66"
+            )
+            self.bars.append((line_id, bx, factor))
+
+        # Настройка Win32 layered window для click-through
         orb_win.update_idletasks()
         hwnd_orb = user32.FindWindowW(None, orb_title)
         if hwnd_orb:
+            GWL_EXSTYLE = -20
+            WS_EX_TRANSPARENT = 0x20
+            WS_EX_LAYERED = 0x80000
             ex_style = user32.GetWindowLongW(hwnd_orb, GWL_EXSTYLE)
-            user32.SetWindowLongW(hwnd_orb, GWL_EXSTYLE,
-                                  ex_style | WS_EX_TRANSPARENT | WS_EX_LAYERED)
+            user32.SetWindowLongW(
+                hwnd_orb,
+                GWL_EXSTYLE,
+                ex_style | WS_EX_TRANSPARENT | WS_EX_LAYERED
+            )
 
         orb_win.withdraw()
         self._orb_win = orb_win
 
-        # Polling: recording-Status alle 100ms pruefen
         self._poll()
         self.root.mainloop()
 
     def _poll(self):
-        """Overlay ein-/ausblenden basierend auf Aufnahme-Status."""
+        """Проверка статуса записи и управление отображением окна."""
         if recording and not self._visible:
-            for win in self._windows:
-                win.deiconify()
             if self._orb_win:
                 self._orb_win.deiconify()
             self._visible = True
             self._animate()
         elif not recording and self._visible:
-            for win in self._windows:
-                win.withdraw()
             if self._orb_win:
                 self._orb_win.withdraw()
             self._visible = False
 
-        # Dashboard toggle (von Tray Links-Klick)
         if _dashboard_toggle.is_set():
             _dashboard_toggle.clear()
             self._toggle_dashboard()
 
-        # Dashboard automatisch schliessen bei Aufnahme-Start
         if recording and self._dashboard_visible:
             self._destroy_dashboard()
 
         self.root.after(100, self._poll)
 
     def _animate(self):
-        """Animation: Pre-gerenderte Frames durchcyclen + Balken-Pulse bei ~30 FPS."""
+        """Анимация эквалайзера с частотой ~40 кадров в секунду."""
         if not self._visible:
             return
 
-        from PIL import ImageTk
+        t = time.time()
+        for line_id, x, factor in self.bars:
+            if calm_mode:
+                # В спокойном режиме медленная плавная пульсация
+                variation = 0.1 * math.sin(t * 3.0 + x * 0.05)
+                level = audio_level * 0.5
+            else:
+                # В активном режиме динамичные колебания
+                variation = 0.25 * math.sin(t * 8.0 + x * 0.1) + 0.08 * math.sin(t * 17.0 - x * 0.2)
+                level = audio_level
 
-        # Frame auswaehlen: Calm Mode = immer statisch, sonst Electric Border
-        if calm_mode or not self._frames_ready:
-            frame = self._static_frame
-        else:
-            elapsed = time.time() - self._t0
-            idx = int(elapsed * 30) % self.NUM_FRAMES
-            frame = self._frames[idx]
+            # Вычисляем финальную высоту
+            val = level * factor * (0.8 + variation)
+            
+            # Микро-дыхание во время тишины, чтобы эквалайзер казался "живым"
+            if level < 0.02:
+                val = 0.03 + 0.03 * math.sin(t * 4.0 + x * 0.2)
 
-        self._orb_photo = ImageTk.PhotoImage(frame)
-        self._orb_label.configure(image=self._orb_photo)
+            val = max(0.0, min(1.0, val))
+            # Максимальная высота 28px (с учетом отступов сверху/снизу)
+            h = 4 + val * 24
 
-        # Balken-Pulse (subtil, ~3s Zyklus)
-        phase = time.time() * 2.0 * math.pi / 3.0
-        factor = (math.sin(phase) + 1) / 2
-        r = int(185 + factor * 54)
-        g = int(28 + factor * 40)
-        b = int(28 + factor * 40)
-        color = f"#{r:02x}{g:02x}{b:02x}"
-        for win in self._windows:
-            win.configure(bg=color)
-
-        self.root.after(33, self._animate)  # ~30 FPS
+            # Обновляем координаты линии относительно центра (y=24)
+            self.canvas.coords(line_id, x, 24 - h / 2, x, 24 + h / 2)
+        self.root.after(25, self._animate)
 
     # ================================================================
     # Dashboard Popup
@@ -1088,7 +1014,36 @@ class RecordingOverlay:
                      font=("Segoe UI", 9), fg=TEXT3, bg=BG).pack(anchor="w", pady=(0, 4))
 
         # ── Trennlinie ──
-        tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(14, 16))
+        tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(14, 12))
+
+        # ── Движок ASR ──
+        eng_header = tk.Frame(main, bg=BG)
+        eng_header.pack(fill="x", pady=(0, 6))
+
+        tk.Label(eng_header, text="ASR ENGINE", font=("Segoe UI Semibold", 9),
+                 fg=TEXT3, bg=BG).pack(side="left")
+
+        tk.Label(eng_header, text="CTRL+ALT+E", font=("Consolas", 8),
+                 fg=TEXT3, bg=BG).pack(side="right")
+
+        eng_btns = tk.Frame(main, bg=BG)
+        eng_btns.pack(fill="x", pady=(0, 14))
+
+        def make_engine_card(parent, name, label, is_active):
+            bg_col = "#14301a" if is_active else BTN
+            fg_col = "#22c55e" if is_active else TEXT2
+            hover_col = "#1e4826" if is_active else BTN_HOVER
+            dot = "\u25cf " if is_active else "\u25cb "
+            btn = tk.Label(parent, text=dot + label, font=("Segoe UI Semibold", 9),
+                           fg=fg_col, bg=bg_col, padx=8, pady=6, cursor="hand2")
+            btn.pack(side="left", padx=(0, 6), expand=True, fill="x")
+            btn.bind("<Button-1>", lambda e: self._dash_switch_engine(name))
+            btn.bind("<Enter>", lambda e: btn.configure(bg=hover_col))
+            btn.bind("<Leave>", lambda e: btn.configure(bg=bg_col))
+            return btn
+
+        make_engine_card(eng_btns, "whisper", "Whisper", current_engine == "whisper")
+        make_engine_card(eng_btns, "gigaam", "GigaAM (Сбер)", current_engine == "gigaam")
 
         # ── Aktions-Buttons ──
         btns = tk.Frame(main, bg=BG)
@@ -1156,6 +1111,13 @@ class RecordingOverlay:
         if step < total:
             self.root.after(18, self._dash_animate, x, w, h, y_end, y_start, step + 1)
 
+    def _dash_switch_engine(self, new_engine):
+        """Umschalten des ASR-Engines ueber Dashboard."""
+        if current_engine != new_engine:
+            threading.Thread(target=switch_engine, args=(new_engine,), daemon=True).start()
+            self._destroy_dashboard()
+            self.root.after(350, self._create_dashboard)
+
     def _dash_toggle_calm(self):
         """Calm Mode umschalten und Dashboard neu aufbauen."""
         global calm_mode
@@ -1178,21 +1140,33 @@ class RecordingOverlay:
 
 
 def load_model():
-    """Whisper-Modell beim Start laden."""
-    global model
+    """ASR-Modell und SmartPostProcessor последовательно при старте загрузить (D-02)."""
+    global model, engine_mgr, post_processor
     import traceback
     try:
-        from faster_whisper import WhisperModel
-
         t0 = time.time()
-        model = WhisperModel(
-            MODEL_SIZE,
-            device="cuda",
-            compute_type="int8_float16",
-        )
+        engine_mgr = asr_engines.EngineManager(default_engine=current_engine)
+        engine_mgr.set_engine(current_engine)
+        model = engine_mgr.get_current_engine()
         load_time = time.time() - t0
-        append_to_history(f"[STARTUP] Modell geladen in {load_time:.1f}s")
-        update_tray("Bereit (CTRL+ALT+D)", create_icon_idle())
+        append_to_history(f"[STARTUP] Движок {current_engine.upper()} geladen in {load_time:.1f}s")
+
+        # D-01: Сброс кэша PyTorch перед инициализацией LLM
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+        # D-02: Инициализация и прогрев LLM
+        if post_processor:
+            update_tray("Lade LLM...", create_icon_loading())
+            t_llm_init = time.time()
+            post_processor.initialize()
+            append_to_history(f"[STARTUP] SmartPostProcessor готов за {time.time() - t_llm_init:.1f}s")
+
+        update_tray_status_ready()
         play_ready_sound()
     except Exception:
         # Fehler in Logdatei schreiben (pythonw hat keine Konsole)
@@ -1261,7 +1235,7 @@ def stop_recording_and_transcribe():
     update_tray("Transkribiere...", create_icon_loading())
 
     if not audio_chunks:
-        update_tray("Bereit (CTRL+ALT+D)", create_icon_idle())
+        update_tray_status_ready()
         return
 
     chunk_count = len(audio_chunks)
@@ -1281,38 +1255,67 @@ def stop_recording_and_transcribe():
             pass
 
     if duration < 0.3:
-        update_tray("Bereit (CTRL+ALT+D)", create_icon_idle())
+        update_tray_status_ready()
         return
 
     try:
         t_start = time.time()
-        segments, info = model.transcribe(
-            audio,
-            language="de",
-            beam_size=3,
-            vad_filter=True,
-            condition_on_previous_text=False,
-            initial_prompt=INITIAL_PROMPT,
-        )
+        context = {
+            "initial_prompt": INITIAL_PROMPT,
+            "filter_hallucinations": filter_hallucinations,
+            "process_segments_and_punctuation": process_segments_and_punctuation,
+            "apply_spoken_punctuation": apply_spoken_punctuation,
+            "apply_word_corrections": apply_word_corrections,
+            "remove_trailing_period": remove_trailing_period,
+        }
 
-        # Generator komplett konsumieren (verhindert Datenverlust bei Iteration-Fehlern)
-        segments_list = list(segments)
+        def on_fallback_notify(title, msg):
+            if tray_icon:
+                try:
+                    tray_icon.notify(msg, title)
+                except Exception:
+                    pass
+
+        text = engine_mgr.transcribe_with_fallback(
+            audio,
+            duration,
+            context,
+            log_fn=append_to_history,
+            notify_fn=on_fallback_notify,
+        )
         t_transcribe = time.time() - t_start
 
-        parts = filter_hallucinations(segments_list)
-        text = " ".join(parts).strip()
-        text = apply_spoken_punctuation(text)
-        text = apply_word_corrections(text)
-        text = remove_trailing_period(text)
+        # D-01: Сброс кэша PyTorch после ASR перед запуском LLM
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+        # Семантическая постобработка через SmartPostProcessor (D-01..D-05)
+        if post_processor and post_processor.enabled and post_processor.is_ready and text:
+            t_llm_start = time.time()
+            try:
+                processed_text = post_processor.process(text, audio_duration=duration)
+                t_llm = time.time() - t_llm_start
+                if processed_text != text:
+                    append_to_history(f"[POST-PROC] {t_llm:.2f}s: '{text}' -> '{processed_text}'")
+                    text = processed_text
+                else:
+                    append_to_history(f"[POST-PROC-BYPASS/UNCHANGED] {t_llm:.2f}s")
+            except Exception as pp_err:
+                append_to_history(f"[POST-PROC-ERROR] Fallback на исходный текст: {pp_err}")
 
         # Performance-Log
         ratio = duration / t_transcribe if t_transcribe > 0 else 0
-        append_to_history(f"[PERF] {duration:.1f}s Audio → {t_transcribe:.1f}s Transkription ({ratio:.1f}x Echtzeit)")
+        eng_tag = current_engine.upper()
+        append_to_history(f"[PERF-{eng_tag}] {duration:.1f}s Audio → {t_transcribe:.1f}s Transkription ({ratio:.1f}x Echtzeit)")
 
         if text:
             if target_window:
                 user32.SetForegroundWindow(target_window)
-                time.sleep(0.1)
+                time.sleep(0.02)  # Optimiert (vorher 0.1s)
 
             old_clipboard = ""
             try:
@@ -1321,10 +1324,10 @@ def stop_recording_and_transcribe():
                 pass
 
             pyperclip.copy(text)
-            time.sleep(0.05)
+            time.sleep(0.01)  # Optimiert (vorher 0.05s)
             keyboard.send("ctrl+v")
 
-            time.sleep(0.15)
+            time.sleep(0.06)  # Optimiert (vorher 0.15s)
             try:
                 pyperclip.copy(old_clipboard)
             except Exception:
@@ -1335,11 +1338,11 @@ def stop_recording_and_transcribe():
     except Exception as e:
         append_to_history(f"[FEHLER] Transkription fehlgeschlagen: {e}")
 
-    update_tray("Bereit (CTRL+ALT+D)", create_icon_idle())
+    update_tray_status_ready()
 
 
 def hotkey_loop():
-    """Keyboard-Loop in eigenem Thread."""
+    """Keyboard-Loop in eigenem Thread fuer Aufnahme (CTRL+ALT+D)."""
     # Warte bis Modell geladen
     while model is None:
         time.sleep(0.1)
@@ -1351,6 +1354,20 @@ def hotkey_loop():
         else:
             stop_recording_and_transcribe()
         while keyboard.is_pressed(HOTKEY):
+            time.sleep(0.01)
+
+
+def engine_switch_hotkey_loop():
+    """Keyboard-Loop fuer schnelles Umschalten des ASR-Engines (CTRL+ALT+E)."""
+    while engine_mgr is None:
+        time.sleep(0.1)
+
+    while True:
+        keyboard.wait(ENGINE_SWITCH_HOTKEY)
+        if not recording:
+            new_eng = "gigaam" if current_engine == "whisper" else "whisper"
+            threading.Thread(target=switch_engine, args=(new_eng,), daemon=True).start()
+        while keyboard.is_pressed(ENGINE_SWITCH_HOTKEY):
             time.sleep(0.01)
 
 
@@ -1405,13 +1422,18 @@ def main():
     # Autostart sicherstellen (Registry Run-Key setzen, alte .lnk aufraeumen)
     ensure_autostart()
 
-    # Config laden (calm_mode etc.)
-    load_config()
+    # Config laden (calm_mode, smart_post_processing etc.)
+    config = load_config()
 
-    # Tray-Icon erstellen (Menu nur fuer default action, natives Menue deaktiviert)
-    menu = pystray.Menu(
-        pystray.MenuItem("Dashboard", on_activate, default=True, visible=False),
-    )
+    # SmartPostProcessor инстанцирование (D-01..D-08)
+    try:
+        global post_processor
+        post_processor = pp_module.create_post_processor(config)
+    except Exception as e:
+        post_processor = None
+
+    # Tray-Icon mit vollstaendigem Kontextmenue (Engine-Switcher, Calm Mode, Dashboard)
+    menu = build_tray_menu()
     tray_icon = pystray.Icon(
         "whisper-dictate",
         create_icon_loading(),
@@ -1419,28 +1441,36 @@ def main():
         menu,
     )
 
-    # Rechts-Klick soll Dashboard oeffnen statt natives Menue (wie Links-Klick)
+    # Links-Klick oeffnet Dashboard, Rechts-Klick oeffnet das native Kontextmenue
     _original_on_notify = tray_icon._on_notify
     def _patched_on_notify(wparam, lparam):
-        if lparam == 0x0205:  # WM_RBUTTONUP: Dashboard statt Popup-Menu
-            tray_icon()
+        if lparam == 0x0202:  # WM_LBUTTONUP: Dashboard
+            _dashboard_toggle.set()
         else:
             _original_on_notify(wparam, lparam)
     tray_icon._on_notify = _patched_on_notify
+    if hasattr(tray_icon, "_message_handlers"):
+        tray_icon._message_handlers[pystray._win32.win32.WM_NOTIFY] = _patched_on_notify
 
     # Recording-Overlay (floating "REC" Anzeige)
     overlay = RecordingOverlay()
     overlay.start()
 
-    # Hotkey-Loop und Modell-Laden in Hintergrund-Threads
+    # Hotkey-Loops und Modell-Laden in Hintergrund-Threads
     hotkey_thread = threading.Thread(target=hotkey_loop, daemon=True)
     hotkey_thread.start()
+
+    engine_hotkey_thread = threading.Thread(target=engine_switch_hotkey_loop, daemon=True)
+    engine_hotkey_thread.start()
 
     model_thread = threading.Thread(target=load_model, daemon=True)
     model_thread.start()
 
     # Tray-Icon blockiert den Hauptthread (muss so sein)
-    tray_icon.run()
+    try:
+        tray_icon.run()
+    finally:
+        os._exit(0)
 
 
 if __name__ == "__main__":

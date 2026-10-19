@@ -1,3 +1,3 @@
 @echo off
 cd /d "%~dp0"
-start "" pythonw whisper-dictate.py
+start "" "venv\Scripts\pythonw.exe" whisper-dictate.py

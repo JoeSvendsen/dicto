@@ -50,25 +50,21 @@ if errorlevel 1 (
 echo.
 echo [2/5] Installiere Python-Pakete...
 echo.
-pip install faster-whisper sounddevice keyboard pyperclip pystray Pillow
+pip install faster-whisper sounddevice keyboard pyperclip pystray Pillow huggingface_hub
+pip install llama-cpp-python --prefer-binary --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu124
 if errorlevel 1 (
     echo.
-    echo [FEHLER] Paketinstallation fehlgeschlagen.
-    echo          Versuche: pip install --upgrade pip
-    echo.
-    pause
-    exit /b 1
+    echo [WARNUNG] llama-cpp-python Installation fehlgeschlagen. SmartPostProcessor laeuft evtl. im Fallback-Modus.
 )
 
 echo.
 echo [3/5] Erstelle Autostart (Registry Run-Key)...
 echo.
 
-:: pythonw.exe Pfad dynamisch ermitteln
-for /f "delims=" %%p in ('python -c "import sys,os;print(os.path.join(os.path.dirname(sys.executable),'pythonw.exe'))"') do set "PYTHONW=%%p"
+:: pythonw.exe Pfad aus virtuellem Env setzen
 set "SCRIPT_DIR=%~dp0"
-:: Trailing backslash entfernen
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
+set "PYTHONW=%SCRIPT_DIR%\venv\Scripts\pythonw.exe"
 
 :: Registry Run-Key setzen (HKCU, kein Admin noetig)
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v WhisperDiktiertool /t REG_SZ /d "\"%PYTHONW%\" \"%SCRIPT_DIR%\whisper-dictate.py\"" /f >nul 2>&1
@@ -105,7 +101,7 @@ if errorlevel 1 (
 echo.
 echo [5/5] Starte Whisper Diktiertool...
 echo.
-start "" pythonw "%~dp0whisper-dictate.py"
+start "" "%~dp0venv\Scripts\pythonw.exe" "%~dp0whisper-dictate.py"
 
 echo ============================================
 echo   Setup abgeschlossen!

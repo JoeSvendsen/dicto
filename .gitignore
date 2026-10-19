@@ -12,3 +12,15 @@ __pycache__/
 # IDE
 .vscode/
 .idea/
+
+# Models & Weights
+models/
+*.gguf
+*.pt
+*.onnx
+latest_silero_models.yml
+
+# Temporary & backup files
+*.txt
+*.bak
+venv/
