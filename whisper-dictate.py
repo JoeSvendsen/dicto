@@ -1,4 +1,4 @@
-"""
+﻿"""
 Whisper Diktiertool - Sprechen & Text einfuegen
 ================================================
 Druecke CTRL+ALT+D zum Starten/Stoppen der Aufnahme.
@@ -36,8 +36,7 @@ for _lib in ("cublas", "cudnn"):
 if _dll_dirs:
     os.environ["PATH"] = os.pathsep.join(_dll_dirs) + os.pathsep + os.environ.get("PATH", "")
 
-# D-01: Предотвращение фрагментации VRAM в PyTorch
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+# D-01: РџСЂРµРґРѕС‚РІСЂР°С‰РµРЅРёРµ С„СЂР°РіРјРµРЅС‚Р°С†РёРё VRAM РІ PyTorch
 
 import time
 import math
@@ -55,7 +54,7 @@ import winsound
 import asr_engines
 import post_processor as pp_module
 
-# Глобальный перехватчик исключений для всех потоков
+# Р“Р»РѕР±Р°Р»СЊРЅС‹Р№ РїРµСЂРµС…РІР°С‚С‡РёРє РёСЃРєР»СЋС‡РµРЅРёР№ РґР»СЏ РІСЃРµС… РїРѕС‚РѕРєРѕРІ
 def _global_exception_handler(exctype, value, tb):
     import traceback
     try:
@@ -89,21 +88,21 @@ PAUSE_PERIOD_THRESHOLD = 0.40  # Pause >= N Sekunden zwischen Segmenten -> Satze
 # Fachbegriffe die Whisper korrekt erkennen soll (biased den Decoder, kein Performance-Impact)
 INITIAL_PROMPT = "CLAUDE.md, Whisper, faster-whisper, Python, CUDA, RTX 4060, committe, pushe, Punkt, YOLO, TryoTrix, CMD, committen, pushen, Commit, Push"
 
-# Gesprochene Satzzeichen → echte Zeichen (Regex-Pattern, case-insensitive)
+# Gesprochene Satzzeichen в†’ echte Zeichen (Regex-Pattern, case-insensitive)
 # Kommas/Leerzeichen vor und nach dem Wort werden mit-konsumiert
 SPOKEN_PUNCTUATION = {
-    r'[,\s]*[-–]?\s*(?:двоеточие|doppelpunkt)[,\s]*': ': ',
-    r'[,\s]*[-–]?\s*(?:точка с запятой|semikolon)[,\s]*': '; ',
-    r'[,\s]*[-–]?\s*(?:восклицательный знак|ausrufezeichen)': '!',
-    r'[,\s]*[-–]?\s*(?:вопросительный знак|fragezeichen)': '?',
-    r'[,\s]*[-–]?\s*(?:тире|дефис|gedankenstrich)[,\s]*': ' - ',
-    r'[,\s]*[-–]?\s*(?:косая черта|сляш|slash|schrägstrich)[,\s]*': '/',
-    r'[,\s]*[-–]?\s*(?:кавычки|anführungszeichen)[,\s]*': '"',
-    r'[,\s]*[-–]?\s*(?:точка|punkt)': '.',
-    r'[,\s]*[-–]?\s*(?:запятая|komma)': ', ',
+    r'[,\s]*[-вЂ“]?\s*(?:РґРІРѕРµС‚РѕС‡РёРµ|doppelpunkt)[,\s]*': ': ',
+    r'[,\s]*[-вЂ“]?\s*(?:С‚РѕС‡РєР° СЃ Р·Р°РїСЏС‚РѕР№|semikolon)[,\s]*': '; ',
+    r'[,\s]*[-вЂ“]?\s*(?:РІРѕСЃРєР»РёС†Р°С‚РµР»СЊРЅС‹Р№ Р·РЅР°Рє|ausrufezeichen)': '!',
+    r'[,\s]*[-вЂ“]?\s*(?:РІРѕРїСЂРѕСЃРёС‚РµР»СЊРЅС‹Р№ Р·РЅР°Рє|fragezeichen)': '?',
+    r'[,\s]*[-вЂ“]?\s*(?:С‚РёСЂРµ|РґРµС„РёСЃ|gedankenstrich)[,\s]*': ' - ',
+    r'[,\s]*[-вЂ“]?\s*(?:РєРѕСЃР°СЏ С‡РµСЂС‚Р°|СЃР»СЏС€|slash|schrГ¤gstrich)[,\s]*': '/',
+    r'[,\s]*[-вЂ“]?\s*(?:РєР°РІС‹С‡РєРё|anfГјhrungszeichen)[,\s]*': '"',
+    r'[,\s]*[-вЂ“]?\s*(?:С‚РѕС‡РєР°|punkt)': '.',
+    r'[,\s]*[-вЂ“]?\s*(?:Р·Р°РїСЏС‚Р°СЏ|komma)': ', ',
 }
 
-# Wortkorrekturen: Whisper-Fehlerkennungen → richtige Schreibweise (Regex, case-insensitive)
+# Wortkorrekturen: Whisper-Fehlerkennungen в†’ richtige Schreibweise (Regex, case-insensitive)
 WORD_CORRECTIONS = {
     r'\bTrial[\s-]?Tricks?\b': 'TryoTrix',
     r'\bTry[\s-]?o[\s-]?Tricks?\b': 'TryoTrix',
@@ -115,18 +114,18 @@ WORD_CORRECTIONS = {
 
 # Bekannte Whisper-Halluzinationen bei Stille (lowercase fuer Vergleich)
 HALLUCINATION_PHRASES = {
-    # Русские галлюцинации
-    "редактор субтитров н.закомолдина",
-    "редактор субтитров н. закомолдина",
-    "редактор субтитров",
-    "н.закомолдина",
-    "н. закомолдина",
-    "[музыка]",
-    "музыка",
-    "субтитры",
-    "подписчики",
-    "продолжение следует",
-    # Немецкие
+    # Р СѓСЃСЃРєРёРµ РіР°Р»Р»СЋС†РёРЅР°С†РёРё
+    "СЂРµРґР°РєС‚РѕСЂ СЃСѓР±С‚РёС‚СЂРѕРІ РЅ.Р·Р°РєРѕРјРѕР»РґРёРЅР°",
+    "СЂРµРґР°РєС‚РѕСЂ СЃСѓР±С‚РёС‚СЂРѕРІ РЅ. Р·Р°РєРѕРјРѕР»РґРёРЅР°",
+    "СЂРµРґР°РєС‚РѕСЂ СЃСѓР±С‚РёС‚СЂРѕРІ",
+    "РЅ.Р·Р°РєРѕРјРѕР»РґРёРЅР°",
+    "РЅ. Р·Р°РєРѕРјРѕР»РґРёРЅР°",
+    "[РјСѓР·С‹РєР°]",
+    "РјСѓР·С‹РєР°",
+    "СЃСѓР±С‚РёС‚СЂС‹",
+    "РїРѕРґРїРёСЃС‡РёРєРё",
+    "РїСЂРѕРґРѕР»Р¶РµРЅРёРµ СЃР»РµРґСѓРµС‚",
+    # РќРµРјРµС†РєРёРµ
     "untertitelung von zdf",
     "untertitel von zdf",
     "untertitelung des zdf",
@@ -134,14 +133,14 @@ HALLUCINATION_PHRASES = {
     "untertitel der amara.org-community",
     "copyright wdr",
     "copyright swr",
-    "vielen dank fürs zuschauen",
-    "vielen dank für's zuschauen",
-    "danke fürs zuschauen",
+    "vielen dank fГјrs zuschauen",
+    "vielen dank fГјr's zuschauen",
+    "danke fГјrs zuschauen",
     "thanks for watching",
     "thank you for watching",
-    "bis zum nächsten mal",
-    "ich danke euch fürs zuschauen",
-    "tschüss",
+    "bis zum nГ¤chsten mal",
+    "ich danke euch fГјrs zuschauen",
+    "tschГјss",
     "vielen dank.",
     "vielen dank",
     "untertitelung des zdf, 2020",
@@ -164,7 +163,7 @@ stream = None
 target_window = None
 tray_icon = None
 calm_mode = False  # True = statisches Mic-Icon statt Electric Border
-post_processor = None  # Инстанс SmartPostProcessor (D-01..D-08)
+post_processor = None  # РРЅСЃС‚Р°РЅСЃ SmartPostProcessor (D-01..D-08)
 _dashboard_toggle = threading.Event()  # Signal von Tray (Links-Klick) an tkinter-Thread
 
 
@@ -289,7 +288,7 @@ def play_ready_sound():
     """Sanfter Ready-Chime nach Modell-Laden (nur beim Start)."""
     try:
         sr = 44100
-        # Zwei aufsteigende Töne: G5 → C6 (sanftes "ding-ding")
+        # Zwei aufsteigende TГ¶ne: G5 в†’ C6 (sanftes "ding-ding")
         t1 = np.linspace(0, 0.12, int(sr * 0.12), False)
         t2 = np.linspace(0, 0.25, int(sr * 0.25), False)
         note1 = np.sin(2 * np.pi * 784 * t1) * np.exp(-t1 * 12)  # G5, kurz
@@ -367,7 +366,7 @@ def process_segments_and_punctuation(valid_segments, audio_data=None):
 
     # Nach . ! ? naechsten Buchstaben grossschreiben (falls Whisper klein beginnt)
     raw_text = re.sub(
-        r'([.!?]\s+)([a-zа-яё])',
+        r'([.!?]\s+)([a-zР°-СЏС‘])',
         lambda m: m.group(1) + m.group(2).upper(),
         raw_text
     )
@@ -465,8 +464,8 @@ def load_config() -> dict:
 
 def save_config(updates: dict = None):
     """
-    Неразрушающее сохранение настроек: объединяет обновления с текущим файлом,
-    сохраняя все неизвестные и вложенные ключи (D-06).
+    РќРµСЂР°Р·СЂСѓС€Р°СЋС‰РµРµ СЃРѕС…СЂР°РЅРµРЅРёРµ РЅР°СЃС‚СЂРѕРµРє: РѕР±СЉРµРґРёРЅСЏРµС‚ РѕР±РЅРѕРІР»РµРЅРёСЏ СЃ С‚РµРєСѓС‰РёРј С„Р°Р№Р»РѕРј,
+    СЃРѕС…СЂР°РЅСЏСЏ РІСЃРµ РЅРµРёР·РІРµСЃС‚РЅС‹Рµ Рё РІР»РѕР¶РµРЅРЅС‹Рµ РєР»СЋС‡Рё (D-06).
     """
     cfg = load_config()
     if updates:
@@ -487,36 +486,41 @@ def save_config(updates: dict = None):
 
 def get_engine_display_name():
     """Benutzerfreundlicher Name des aktuellen ASR-Engines."""
-    return "Whisper (OpenAI)" if current_engine == "whisper" else "GigaAM (Сбер + Silero)"
+    return "Whisper (OpenAI)" if current_engine == "whisper" else "GigaAM (РЎР±РµСЂ + Silero)"
 
 
 def update_tray_status_ready():
     """Tray-Status auf 'Bereit' mit aktuellem Engine-Tag aktualisieren."""
     eng_tag = "Whisper" if current_engine == "whisper" else "GigaAM"
+    if tray_icon:
+        try:
+            tray_icon.menu = build_tray_menu()
+        except Exception:
+            pass
     update_tray(f"Bereit [{eng_tag}] (CTRL+ALT+D)", create_icon_idle())
 
 
 def build_tray_menu():
     """Kontextmenue fuer das System-Tray-Icon."""
     return pystray.Menu(
-        pystray.MenuItem("Панель управления (Dashboard)", on_activate, default=True),
+        pystray.MenuItem("РџР°РЅРµР»СЊ СѓРїСЂР°РІР»РµРЅРёСЏ (Dashboard)", on_activate, default=True),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(
-            "Движок: Whisper (OpenAI)",
+            "Р”РІРёР¶РѕРє: Whisper (OpenAI)",
             lambda icon, item: threading.Thread(target=switch_engine, args=("whisper",), daemon=True).start(),
             checked=lambda item: current_engine == "whisper",
             radio=True,
         ),
         pystray.MenuItem(
-            "Движок: GigaAM (Сбер + Silero)",
+            "Р”РІРёР¶РѕРє: GigaAM (РЎР±РµСЂ + Silero)",
             lambda icon, item: threading.Thread(target=switch_engine, args=("gigaam",), daemon=True).start(),
             checked=lambda item: current_engine == "gigaam",
             radio=True,
         ),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Спокойный режим (Calm Mode)", on_toggle_calm, checked=lambda item: calm_mode),
-        pystray.MenuItem("Перезапустить", on_restart),
-        pystray.MenuItem("Выход", on_quit),
+        pystray.MenuItem("РЎРїРѕРєРѕР№РЅС‹Р№ СЂРµР¶РёРј (Calm Mode)", on_toggle_calm, checked=lambda item: calm_mode),
+        pystray.MenuItem("РџРµСЂРµР·Р°РїСѓСЃС‚РёС‚СЊ", on_restart),
+        pystray.MenuItem("Р’С‹С…РѕРґ", on_quit),
     )
 
 
@@ -531,7 +535,7 @@ def switch_engine(engine_name: str, show_sound=True):
     if current_engine == engine_name and engine_mgr.get_current_engine().is_loaded:
         return
 
-    # Защита от параллельных кликов
+    # Р—Р°С‰РёС‚Р° РѕС‚ РїР°СЂР°Р»Р»РµР»СЊРЅС‹С… РєР»РёРєРѕРІ
     if not _switch_lock.acquire(blocking=False):
         return
 
@@ -547,9 +551,14 @@ def switch_engine(engine_name: str, show_sound=True):
         model = engine_mgr.get_current_engine()
         save_config()
         elapsed = time.time() - t0
-        append_to_history(f"[ENGINE] Активный движок переключен на: {current_engine.upper()} за {elapsed:.2f}s")
+        append_to_history(f"[ENGINE] РђРєС‚РёРІРЅС‹Р№ РґРІРёР¶РѕРє РїРµСЂРµРєР»СЋС‡РµРЅ РЅР°: {current_engine.upper()} Р·Р° {elapsed:.2f}s")
         if show_sound:
             play_engine_switch_sound()
+        if tray_icon:
+            try:
+                tray_icon.notify(f"Активный движок: {current_engine.upper()}", "Whisper-Type")
+            except Exception:
+                pass
         update_tray_status_ready()
     except Exception as e:
         append_to_history(f"[FEHLER] Fehler beim Umschalten auf {engine_name}: {e}")
@@ -635,15 +644,15 @@ def get_monitors():
 
 
 class RecordingOverlay:
-    """Полупрозрачная черная капсула внизу экрана с зеленым эквалайзером."""
+    """РџРѕР»СѓРїСЂРѕР·СЂР°С‡РЅР°СЏ С‡РµСЂРЅР°СЏ РєР°РїСЃСѓР»Р° РІРЅРёР·Сѓ СЌРєСЂР°РЅР° СЃ Р·РµР»РµРЅС‹Рј СЌРєРІР°Р»Р°Р№Р·РµСЂРѕРј."""
 
     CAPSULE_WIDTH = 220
     CAPSULE_HEIGHT = 48
-    TRANS_COLOR = (1, 1, 1)  # RGB для прозрачности (будет #010101)
+    TRANS_COLOR = (1, 1, 1)  # RGB РґР»СЏ РїСЂРѕР·СЂР°С‡РЅРѕСЃС‚Рё (Р±СѓРґРµС‚ #010101)
 
     def __init__(self):
         self.root = None
-        self._windows = []  # Сохраняем пустым для совместимости
+        self._windows = []  # РЎРѕС…СЂР°РЅСЏРµРј РїСѓСЃС‚С‹Рј РґР»СЏ СЃРѕРІРјРµСЃС‚РёРјРѕСЃС‚Рё
         self._orb_win = None
         self.canvas = None
         self.bars = []
@@ -652,7 +661,7 @@ class RecordingOverlay:
         self._dashboard_visible = False
 
     def start(self):
-        """Запуск оверлея в отдельном потоке."""
+        """Р—Р°РїСѓСЃРє РѕРІРµСЂР»РµСЏ РІ РѕС‚РґРµР»СЊРЅРѕРј РїРѕС‚РѕРєРµ."""
         thread = threading.Thread(target=self._run, daemon=True)
         thread.start()
 
@@ -665,31 +674,31 @@ class RecordingOverlay:
         monitors = get_monitors()
         primary = monitors[0] if monitors else (0, 0, 1920, 1080)
         
-        # Создаем окно капсулы
+        # РЎРѕР·РґР°РµРј РѕРєРЅРѕ РєР°РїСЃСѓР»С‹
         orb_win = tk.Toplevel(self.root)
         orb_title = "WhisperORB"
         orb_win.title(orb_title)
         orb_win.overrideredirect(True)
         orb_win.attributes("-topmost", True)
         
-        # Прозрачный фон для кликабельности и округлости
+        # РџСЂРѕР·СЂР°С‡РЅС‹Р№ С„РѕРЅ РґР»СЏ РєР»РёРєР°Р±РµР»СЊРЅРѕСЃС‚Рё Рё РѕРєСЂСѓРіР»РѕСЃС‚Рё
         trans = "#{:02x}{:02x}{:02x}".format(*self.TRANS_COLOR)
         orb_win.configure(bg=trans)
         orb_win.attributes("-transparentcolor", trans)
-        # Уровень непрозрачности самой капсулы
+        # РЈСЂРѕРІРµРЅСЊ РЅРµРїСЂРѕР·СЂР°С‡РЅРѕСЃС‚Рё СЃР°РјРѕР№ РєР°РїСЃСѓР»С‹
         orb_win.attributes("-alpha", 0.85)
 
-        # Вычисляем позицию: внизу по центру основного экрана
+        # Р’С‹С‡РёСЃР»СЏРµРј РїРѕР·РёС†РёСЋ: РІРЅРёР·Сѓ РїРѕ С†РµРЅС‚СЂСѓ РѕСЃРЅРѕРІРЅРѕРіРѕ СЌРєСЂР°РЅР°
         primary_width = primary[2] - primary[0]
         primary_height = primary[3] - primary[1]
         
         x = primary[0] + (primary_width - self.CAPSULE_WIDTH) // 2
-        # 80px отступ снизу (чуть выше стандартной панели задач Windows)
+        # 80px РѕС‚СЃС‚СѓРї СЃРЅРёР·Сѓ (С‡СѓС‚СЊ РІС‹С€Рµ СЃС‚Р°РЅРґР°СЂС‚РЅРѕР№ РїР°РЅРµР»Рё Р·Р°РґР°С‡ Windows)
         y = primary[1] + primary_height - self.CAPSULE_HEIGHT - 80
         
         orb_win.geometry(f"{self.CAPSULE_WIDTH}x{self.CAPSULE_HEIGHT}+{x}+{y}")
 
-        # Создаем Canvas для рисования капсулы и эквалайзера
+        # РЎРѕР·РґР°РµРј Canvas РґР»СЏ СЂРёСЃРѕРІР°РЅРёСЏ РєР°РїСЃСѓР»С‹ Рё СЌРєРІР°Р»Р°Р№Р·РµСЂР°
         self.canvas = tk.Canvas(
             orb_win,
             width=self.CAPSULE_WIDTH,
@@ -699,19 +708,19 @@ class RecordingOverlay:
         )
         self.canvas.pack()
 
-        # Рисуем аккуратную капсулу с помощью толстой скругленной линии
-        # Внешняя граница (border)
+        # Р РёСЃСѓРµРј Р°РєРєСѓСЂР°С‚РЅСѓСЋ РєР°РїСЃСѓР»Сѓ СЃ РїРѕРјРѕС‰СЊСЋ С‚РѕР»СЃС‚РѕР№ СЃРєСЂСѓРіР»РµРЅРЅРѕР№ Р»РёРЅРёРё
+        # Р’РЅРµС€РЅСЏСЏ РіСЂР°РЅРёС†Р° (border)
         self.canvas.create_line(
             24, 24, self.CAPSULE_WIDTH - 24, 24,
             width=50, capstyle="round", fill="#202020"
         )
-        # Внутренняя область капсулы (полупрозрачный черный/очень темный цвет)
+        # Р’РЅСѓС‚СЂРµРЅРЅСЏСЏ РѕР±Р»Р°СЃС‚СЊ РєР°РїСЃСѓР»С‹ (РїРѕР»СѓРїСЂРѕР·СЂР°С‡РЅС‹Р№ С‡РµСЂРЅС‹Р№/РѕС‡РµРЅСЊ С‚РµРјРЅС‹Р№ С†РІРµС‚)
         self.canvas.create_line(
             24, 24, self.CAPSULE_WIDTH - 24, 24,
             width=48, capstyle="round", fill="#0b0b0b"
         )
 
-        # Создаем полосы эквалайзера (11 штук)
+        # РЎРѕР·РґР°РµРј РїРѕР»РѕСЃС‹ СЌРєРІР°Р»Р°Р№Р·РµСЂР° (11 С€С‚СѓРє)
         factors = [0.2, 0.4, 0.6, 0.8, 1.0, 1.1, 1.0, 0.8, 0.6, 0.4, 0.2]
         spacing = 10
         start_x = (self.CAPSULE_WIDTH // 2) - ((len(factors) - 1) * spacing) // 2
@@ -719,14 +728,14 @@ class RecordingOverlay:
         self.bars = []
         for i, factor in enumerate(factors):
             bx = start_x + i * spacing
-            # Начальные линии минимальной высоты
+            # РќР°С‡Р°Р»СЊРЅС‹Рµ Р»РёРЅРёРё РјРёРЅРёРјР°Р»СЊРЅРѕР№ РІС‹СЃРѕС‚С‹
             line_id = self.canvas.create_line(
                 bx, 24 - 3, bx, 24 + 3,
                 width=4, capstyle="round", fill="#00ff66"
             )
             self.bars.append((line_id, bx, factor))
 
-        # Настройка Win32 layered window для click-through
+        # РќР°СЃС‚СЂРѕР№РєР° Win32 layered window РґР»СЏ click-through
         orb_win.update_idletasks()
         hwnd_orb = user32.FindWindowW(None, orb_title)
         if hwnd_orb:
@@ -747,7 +756,7 @@ class RecordingOverlay:
         self.root.mainloop()
 
     def _poll(self):
-        """Проверка статуса записи и управление отображением окна."""
+        """РџСЂРѕРІРµСЂРєР° СЃС‚Р°С‚СѓСЃР° Р·Р°РїРёСЃРё Рё СѓРїСЂР°РІР»РµРЅРёРµ РѕС‚РѕР±СЂР°Р¶РµРЅРёРµРј РѕРєРЅР°."""
         if recording and not self._visible:
             if self._orb_win:
                 self._orb_win.deiconify()
@@ -768,33 +777,33 @@ class RecordingOverlay:
         self.root.after(100, self._poll)
 
     def _animate(self):
-        """Анимация эквалайзера с частотой ~40 кадров в секунду."""
+        """РђРЅРёРјР°С†РёСЏ СЌРєРІР°Р»Р°Р№Р·РµСЂР° СЃ С‡Р°СЃС‚РѕС‚РѕР№ ~40 РєР°РґСЂРѕРІ РІ СЃРµРєСѓРЅРґСѓ."""
         if not self._visible:
             return
 
         t = time.time()
         for line_id, x, factor in self.bars:
             if calm_mode:
-                # В спокойном режиме медленная плавная пульсация
+                # Р’ СЃРїРѕРєРѕР№РЅРѕРј СЂРµР¶РёРјРµ РјРµРґР»РµРЅРЅР°СЏ РїР»Р°РІРЅР°СЏ РїСѓР»СЊСЃР°С†РёСЏ
                 variation = 0.1 * math.sin(t * 3.0 + x * 0.05)
                 level = audio_level * 0.5
             else:
-                # В активном режиме динамичные колебания
+                # Р’ Р°РєС‚РёРІРЅРѕРј СЂРµР¶РёРјРµ РґРёРЅР°РјРёС‡РЅС‹Рµ РєРѕР»РµР±Р°РЅРёСЏ
                 variation = 0.25 * math.sin(t * 8.0 + x * 0.1) + 0.08 * math.sin(t * 17.0 - x * 0.2)
                 level = audio_level
 
-            # Вычисляем финальную высоту
+            # Р’С‹С‡РёСЃР»СЏРµРј С„РёРЅР°Р»СЊРЅСѓСЋ РІС‹СЃРѕС‚Сѓ
             val = level * factor * (0.8 + variation)
             
-            # Микро-дыхание во время тишины, чтобы эквалайзер казался "живым"
+            # РњРёРєСЂРѕ-РґС‹С…Р°РЅРёРµ РІРѕ РІСЂРµРјСЏ С‚РёС€РёРЅС‹, С‡С‚РѕР±С‹ СЌРєРІР°Р»Р°Р№Р·РµСЂ РєР°Р·Р°Р»СЃСЏ "Р¶РёРІС‹Рј"
             if level < 0.02:
                 val = 0.03 + 0.03 * math.sin(t * 4.0 + x * 0.2)
 
             val = max(0.0, min(1.0, val))
-            # Максимальная высота 28px (с учетом отступов сверху/снизу)
+            # РњР°РєСЃРёРјР°Р»СЊРЅР°СЏ РІС‹СЃРѕС‚Р° 28px (СЃ СѓС‡РµС‚РѕРј РѕС‚СЃС‚СѓРїРѕРІ СЃРІРµСЂС…Сѓ/СЃРЅРёР·Сѓ)
             h = 4 + val * 24
 
-            # Обновляем координаты линии относительно центра (y=24)
+            # РћР±РЅРѕРІР»СЏРµРј РєРѕРѕСЂРґРёРЅР°С‚С‹ Р»РёРЅРёРё РѕС‚РЅРѕСЃРёС‚РµР»СЊРЅРѕ С†РµРЅС‚СЂР° (y=24)
             self.canvas.coords(line_id, x, 24 - h / 2, x, 24 + h / 2)
         self.root.after(25, self._animate)
 
@@ -827,7 +836,7 @@ class RecordingOverlay:
             self._destroy_dashboard()
             return
 
-        # ── Design Tokens ──
+        # в”Ђв”Ђ Design Tokens в”Ђв”Ђ
         BG = "#0c0c18"
         CARD = "#13132a"
         CARD_BORDER = "#222244"
@@ -867,7 +876,7 @@ class RecordingOverlay:
         spacer.pack(fill="x")
         spacer.pack_propagate(False)
 
-        # ── Header ──
+        # в”Ђв”Ђ Header в”Ђв”Ђ
         hdr = tk.Frame(main, bg=BG)
         hdr.pack(fill="x", pady=(0, 4))
 
@@ -881,7 +890,7 @@ class RecordingOverlay:
         close_btn.bind("<Enter>", lambda e: close_btn.configure(fg=ACCENT))
         close_btn.bind("<Leave>", lambda e: close_btn.configure(fg=TEXT3))
 
-        # ── Status-Zeile ──
+        # в”Ђв”Ђ Status-Zeile в”Ђв”Ђ
         status_f = tk.Frame(main, bg=BG)
         status_f.pack(fill="x", pady=(2, 16))
 
@@ -903,10 +912,10 @@ class RecordingOverlay:
         tk.Label(status_f, text="CTRL+ALT+D", font=("Consolas", 9),
                  fg=TEXT3, bg=BG).pack(side="right")
 
-        # ── Trennlinie ──
+        # в”Ђв”Ђ Trennlinie в”Ђв”Ђ
         tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(0, 16))
 
-        # ── Statistik-Karten ──
+        # в”Ђв”Ђ Statistik-Karten в”Ђв”Ђ
         count, total_sec = get_today_stats()
         minutes = total_sec / 60
 
@@ -939,10 +948,10 @@ class RecordingOverlay:
         make_stat_card(cards_row, count, "Dictations", GREEN, {"padx": (0, 5)})
         make_stat_card(cards_row, f"{minutes:.1f}", "Min Saved", AMBER, {"padx": (5, 0)})
 
-        # ── Trennlinie ──
+        # в”Ђв”Ђ Trennlinie в”Ђв”Ђ
         tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(0, 16))
 
-        # ── Verlauf ──
+        # в”Ђв”Ђ Verlauf в”Ђв”Ђ
         logs = get_recent_logs(8)
 
         history_hdr = tk.Frame(main, bg=BG)
@@ -1013,10 +1022,10 @@ class RecordingOverlay:
             tk.Label(main, text="No dictations yet",
                      font=("Segoe UI", 9), fg=TEXT3, bg=BG).pack(anchor="w", pady=(0, 4))
 
-        # ── Trennlinie ──
+        # в”Ђв”Ђ Trennlinie в”Ђв”Ђ
         tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(14, 12))
 
-        # ── Движок ASR ──
+        # в”Ђв”Ђ Р”РІРёР¶РѕРє ASR в”Ђв”Ђ
         eng_header = tk.Frame(main, bg=BG)
         eng_header.pack(fill="x", pady=(0, 6))
 
@@ -1043,9 +1052,9 @@ class RecordingOverlay:
             return btn
 
         make_engine_card(eng_btns, "whisper", "Whisper", current_engine == "whisper")
-        make_engine_card(eng_btns, "gigaam", "GigaAM (Сбер)", current_engine == "gigaam")
+        make_engine_card(eng_btns, "gigaam", "GigaAM (РЎР±РµСЂ)", current_engine == "gigaam")
 
-        # ── Aktions-Buttons ──
+        # в”Ђв”Ђ Aktions-Buttons в”Ђв”Ђ
         btns = tk.Frame(main, bg=BG)
         btns.pack(fill="x")
 
@@ -1067,7 +1076,7 @@ class RecordingOverlay:
         make_action_btn(btns, "\u21bb Restart", self._dash_restart)
         make_action_btn(btns, "\u23fb Quit", self._dash_quit)
 
-        # ── Positionierung & Animation ──
+        # в”Ђв”Ђ Positionierung & Animation в”Ђв”Ђ
         win.update_idletasks()
         win_w = max(WIDTH, win.winfo_reqwidth())
         win_h = win.winfo_reqheight()
@@ -1140,7 +1149,7 @@ class RecordingOverlay:
 
 
 def load_model():
-    """ASR-Modell und SmartPostProcessor последовательно при старте загрузить (D-02)."""
+    """ASR-Modell und SmartPostProcessor РїРѕСЃР»РµРґРѕРІР°С‚РµР»СЊРЅРѕ РїСЂРё СЃС‚Р°СЂС‚Рµ Р·Р°РіСЂСѓР·РёС‚СЊ (D-02)."""
     global model, engine_mgr, post_processor
     import traceback
     try:
@@ -1149,9 +1158,9 @@ def load_model():
         engine_mgr.set_engine(current_engine)
         model = engine_mgr.get_current_engine()
         load_time = time.time() - t0
-        append_to_history(f"[STARTUP] Движок {current_engine.upper()} geladen in {load_time:.1f}s")
+        append_to_history(f"[STARTUP] Р”РІРёР¶РѕРє {current_engine.upper()} geladen in {load_time:.1f}s")
 
-        # D-01: Сброс кэша PyTorch перед инициализацией LLM
+        # D-01: РЎР±СЂРѕСЃ РєСЌС€Р° PyTorch РїРµСЂРµРґ РёРЅРёС†РёР°Р»РёР·Р°С†РёРµР№ LLM
         try:
             import torch
             if torch.cuda.is_available():
@@ -1159,12 +1168,12 @@ def load_model():
         except Exception:
             pass
 
-        # D-02: Инициализация и прогрев LLM
+        # D-02: РРЅРёС†РёР°Р»РёР·Р°С†РёСЏ Рё РїСЂРѕРіСЂРµРІ LLM
         if post_processor:
             update_tray("Lade LLM...", create_icon_loading())
             t_llm_init = time.time()
             post_processor.initialize()
-            append_to_history(f"[STARTUP] SmartPostProcessor готов за {time.time() - t_llm_init:.1f}s")
+            append_to_history(f"[STARTUP] SmartPostProcessor РіРѕС‚РѕРІ Р·Р° {time.time() - t_llm_init:.1f}s")
 
         update_tray_status_ready()
         play_ready_sound()
@@ -1249,7 +1258,7 @@ def stop_recording_and_transcribe():
             log_path = os.path.join(os.path.dirname(__file__), "whisper-history.log")
             timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             with open(log_path, "a", encoding="utf-8") as f:
-                f.write(f"[{timestamp}] ⚠ OVERFLOW: {audio_overflow_count}x Input-Overflow, "
+                f.write(f"[{timestamp}] вљ  OVERFLOW: {audio_overflow_count}x Input-Overflow, "
                         f"{chunk_count} Chunks, {duration:.1f}s Audio\n")
         except Exception:
             pass
@@ -1285,7 +1294,7 @@ def stop_recording_and_transcribe():
         )
         t_transcribe = time.time() - t_start
 
-        # D-01: Сброс кэша PyTorch после ASR перед запуском LLM
+        # D-01: РЎР±СЂРѕСЃ РєСЌС€Р° PyTorch РїРѕСЃР»Рµ ASR РїРµСЂРµРґ Р·Р°РїСѓСЃРєРѕРј LLM
         try:
             import torch
             if torch.cuda.is_available():
@@ -1293,7 +1302,7 @@ def stop_recording_and_transcribe():
         except Exception:
             pass
 
-        # Семантическая постобработка через SmartPostProcessor (D-01..D-05)
+        # РЎРµРјР°РЅС‚РёС‡РµСЃРєР°СЏ РїРѕСЃС‚РѕР±СЂР°Р±РѕС‚РєР° С‡РµСЂРµР· SmartPostProcessor (D-01..D-05)
         if post_processor and post_processor.enabled and post_processor.is_ready and text:
             t_llm_start = time.time()
             try:
@@ -1305,12 +1314,12 @@ def stop_recording_and_transcribe():
                 else:
                     append_to_history(f"[POST-PROC-BYPASS/UNCHANGED] {t_llm:.2f}s")
             except Exception as pp_err:
-                append_to_history(f"[POST-PROC-ERROR] Fallback на исходный текст: {pp_err}")
+                append_to_history(f"[POST-PROC-ERROR] Fallback РЅР° РёСЃС…РѕРґРЅС‹Р№ С‚РµРєСЃС‚: {pp_err}")
 
         # Performance-Log
         ratio = duration / t_transcribe if t_transcribe > 0 else 0
         eng_tag = current_engine.upper()
-        append_to_history(f"[PERF-{eng_tag}] {duration:.1f}s Audio → {t_transcribe:.1f}s Transkription ({ratio:.1f}x Echtzeit)")
+        append_to_history(f"[PERF-{eng_tag}] {duration:.1f}s Audio в†’ {t_transcribe:.1f}s Transkription ({ratio:.1f}x Echtzeit)")
 
         if text:
             if target_window:
@@ -1374,7 +1383,7 @@ def engine_switch_hotkey_loop():
 def on_restart(icon, item):
     """Neustart ueber Tray-Menue: neue Instanz starten, dann aktuelle beenden.
 
-    Verwendet pythonw (nicht cmd.exe) fuer den verzögerten Start,
+    Verwendet pythonw (nicht cmd.exe) fuer den verzГ¶gerten Start,
     damit kein Terminal-Fenster sichtbar wird.
     """
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -1425,7 +1434,7 @@ def main():
     # Config laden (calm_mode, smart_post_processing etc.)
     config = load_config()
 
-    # SmartPostProcessor инстанцирование (D-01..D-08)
+    # SmartPostProcessor РёРЅСЃС‚Р°РЅС†РёСЂРѕРІР°РЅРёРµ (D-01..D-08)
     try:
         global post_processor
         post_processor = pp_module.create_post_processor(config)
