@@ -1021,10 +1021,15 @@ class RecordingOverlay:
         tk.Label(eng_header, text="ASR ENGINE", font=("Segoe UI Semibold", 9),
                  fg=TEXT3, bg=BG).pack(side="left")
 
-        tk.Label(eng_header, text="CTRL+ALT+E", font=("Consolas", 8),
-                 fg=TEXT3, bg=BG).pack(side="right")
-
         eng_btns = tk.Frame(main, bg=BG)
+        eng_btns.pack(fill="x", pady=(0, 14))
+
+        btn = tk.Label(eng_btns, text="\u25cf Whisper (OpenAI large-v3-turbo)", font=("Segoe UI Semibold", 9),
+                       fg="#22c55e", bg="#14301a", padx=10, pady=6)
+        btn.pack(side="left", expand=True, fill="x")
+
+        # Aktions-Buttons
+        btns = tk.Frame(main, bg=BG)
         eng_btns.pack(fill="x", pady=(0, 14))
 
         def make_engine_card(parent, name, label, is_active):

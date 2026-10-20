@@ -113,12 +113,12 @@ class BaseLLMBackend(ABC):
     """Абстрактный бэкенд инференса языковой модели."""
 
     @abstractmethod
-    def load(self, model_path: Optional[str] = None, n_ctx: int = 2048, n_gpu_layers: int = -1) -> bool:
+    def load(self, model_path: Optional[str] = None, n_ctx: int = 4096, n_gpu_layers: int = -1) -> bool:
         """Загрузка весов модели в VRAM с поддержкой автоскачивания (D-08)."""
         pass
 
     @abstractmethod
-    def generate(self, prompt: str, max_tokens: int = 1024, temperature: float = 0.1) -> str:
+    def generate(self, prompt: str, max_tokens: int = 2048, temperature: float = 0.1) -> str:
         """Синхронная генерация ответа."""
         pass
 
@@ -146,7 +146,7 @@ class LlamaCppBackend(BaseLLMBackend):
         self._llm = None
         self._loaded = False
 
-    def load(self, model_path: Optional[str] = None, n_ctx: int = 2048, n_gpu_layers: int = -1) -> bool:
+    def load(self, model_path: Optional[str] = None, n_ctx: int = 4096, n_gpu_layers: int = -1) -> bool:
         try:
             import llama_cpp
         except ImportError:
@@ -188,7 +188,7 @@ class LlamaCppBackend(BaseLLMBackend):
             self._loaded = False
             return False
 
-    def generate(self, prompt: str, max_tokens: int = 1024, temperature: float = 0.1) -> str:
+    def generate(self, prompt: str, max_tokens: int = 2048, temperature: float = 0.1) -> str:
         if not self._loaded or self._llm is None:
             raise RuntimeError("Бэкенд не инициализирован.")
         
@@ -223,11 +223,11 @@ class DummyPostProcessorBackend(BaseLLMBackend):
         self._loaded = False
         self.generate_calls = 0
 
-    def load(self, model_path: Optional[str] = None, n_ctx: int = 2048, n_gpu_layers: int = -1) -> bool:
+    def load(self, model_path: Optional[str] = None, n_ctx: int = 4096, n_gpu_layers: int = -1) -> bool:
         self._loaded = True
         return True
 
-    def generate(self, prompt: str, max_tokens: int = 1024, temperature: float = 0.1) -> str:
+    def generate(self, prompt: str, max_tokens: int = 2048, temperature: float = 0.1) -> str:
         self.generate_calls += 1
         # Извлекаем пользовательскую реплику из секции <|im_start|>user
         match = re.search(r'<\|im_start\|>user\s*?\n\s*?Исходная речь:\s*"(.*?)"', prompt, re.DOTALL)
@@ -266,9 +266,9 @@ class SmartPostProcessor:
         model_path: Optional[str] = None,
         enabled: bool = True,
         timeout_sec: float = 2.5,
-        n_ctx: int = 2048,
+        n_ctx: int = 4096,
         temperature: float = 0.1,
-        max_tokens: int = 1024,
+        max_tokens: int = 2048,
         system_prompt: Optional[str] = None,
         min_overlap_ratio: float = 0.40
     ):
@@ -435,8 +435,8 @@ def create_post_processor(config: Optional[dict] = None) -> SmartPostProcessor:
     enabled = sp_cfg.get("enabled", True)
     timeout_sec = sp_cfg.get("timeout_sec", 2.5)
     temperature = sp_cfg.get("temperature", 0.1)
-    n_ctx = sp_cfg.get("n_ctx", 2048)
-    max_tokens = sp_cfg.get("max_tokens", 1024)
+    n_ctx = sp_cfg.get("n_ctx", 4096)
+    max_tokens = sp_cfg.get("max_tokens", 2048)
     min_overlap = sp_cfg.get("min_overlap_ratio", 0.40)
 
     if backend_name == "dummy":
