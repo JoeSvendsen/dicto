@@ -452,7 +452,7 @@ def load_config() -> dict:
                     if sub_k not in user_cfg[k]:
                         user_cfg[k][sub_k] = sub_v
         calm_mode = user_cfg.get("calm_mode", False)
-        current_engine = user_cfg.get("engine", "whisper")
+        current_engine = "whisper"
         if current_engine not in ("whisper", "gigaam"):
             current_engine = "whisper"
         return user_cfg
@@ -503,24 +503,13 @@ def update_tray_status_ready():
 def build_tray_menu():
     """Kontextmenue fuer das System-Tray-Icon."""
     return pystray.Menu(
-        pystray.MenuItem("РџР°РЅРµР»СЊ СѓРїСЂР°РІР»РµРЅРёСЏ (Dashboard)", on_activate, default=True),
+        pystray.MenuItem("Панель управления (Dashboard)", on_activate, default=True),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem(
-            "Р”РІРёР¶РѕРє: Whisper (OpenAI)",
-            lambda icon, item: threading.Thread(target=switch_engine, args=("whisper",), daemon=True).start(),
-            checked=lambda item: current_engine == "whisper",
-            radio=True,
-        ),
-        pystray.MenuItem(
-            "Р”РІРёР¶РѕРє: GigaAM (РЎР±РµСЂ + Silero)",
-            lambda icon, item: threading.Thread(target=switch_engine, args=("gigaam",), daemon=True).start(),
-            checked=lambda item: current_engine == "gigaam",
-            radio=True,
-        ),
+        pystray.MenuItem("Движок: Whisper (OpenAI large-v3-turbo)", lambda icon, item: None, enabled=False),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("РЎРїРѕРєРѕР№РЅС‹Р№ СЂРµР¶РёРј (Calm Mode)", on_toggle_calm, checked=lambda item: calm_mode),
-        pystray.MenuItem("РџРµСЂРµР·Р°РїСѓСЃС‚РёС‚СЊ", on_restart),
-        pystray.MenuItem("Р’С‹С…РѕРґ", on_quit),
+        pystray.MenuItem("Спокойный режим (Calm Mode)", on_toggle_calm, checked=lambda item: calm_mode),
+        pystray.MenuItem("Перезапустить", on_restart),
+        pystray.MenuItem("Выход", on_quit),
     )
 
 
@@ -1469,8 +1458,9 @@ def main():
     hotkey_thread = threading.Thread(target=hotkey_loop, daemon=True)
     hotkey_thread.start()
 
-    engine_hotkey_thread = threading.Thread(target=engine_switch_hotkey_loop, daemon=True)
-    engine_hotkey_thread.start()
+    # engine_switch_hotkey отключен - используется только стабильный Whisper
+    # engine_hotkey_thread = threading.Thread(target=engine_switch_hotkey_loop, daemon=True)
+    # engine_hotkey_thread.start()
 
     model_thread = threading.Thread(target=load_model, daemon=True)
     model_thread.start()
