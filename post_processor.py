@@ -20,14 +20,45 @@ DEFAULT_FILENAME = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
 DEFAULT_MODEL_DIR = os.path.join(os.path.dirname(__file__), "models")
 MIN_FREE_VRAM_MB = 350.0  # Порог VRAM Guard для безопасного инференса (D-01)
 
+# Детерминированный словарь терминов проекта (D-07/D-09)
+PROJECT_TERMS = [
+    (re.compile(r'\bвисперт[ -]?тайп\b', re.IGNORECASE), 'whisper-type'),
+    (re.compile(r'\bвиспер[ -]?тайп\b', re.IGNORECASE), 'whisper-type'),
+    (re.compile(r'\bвиспертайп\b', re.IGNORECASE), 'whisper-type'),
+    (re.compile(r'\bгига[ -]?эйм\b', re.IGNORECASE), 'GigaAM'),
+    (re.compile(r'\bгига[ -]?эй[ -]?эм\b', re.IGNORECASE), 'GigaAM'),
+    (re.compile(r'\bгигаам\b', re.IGNORECASE), 'GigaAM'),
+    (re.compile(r'\bпо[ -]?иплайны\b', re.IGNORECASE), 'pipelines'),
+    (re.compile(r'\bпо[ -]?иплайн\b', re.IGNORECASE), 'pipeline'),
+    (re.compile(r'\bмитинг[ -]?энелист\b', re.IGNORECASE), 'Meeting Analyst'),
+    (re.compile(r'\bтиэспи\b', re.IGNORECASE), 'TSP'),
+    (re.compile(r'\bинтент[ -]?эмди\b', re.IGNORECASE), 'intent.md'),
+    (re.compile(r'\bсингл[ -]?ливинг[ -]?план\b', re.IGNORECASE), 'Single Living Plan'),
+    (re.compile(r'\bгит[ -]?коммит\b', re.IGNORECASE), 'git commit'),
+    (re.compile(r'\bгит[ -]?пуш\b', re.IGNORECASE), 'git push'),
+]
+
+
+def apply_project_terms(text: str) -> str:
+    """Детерминированная нормализация IT-терминов и названий проектов."""
+    if not text:
+        return text
+    result = text
+    for pattern, replacement in PROJECT_TERMS:
+        result = pattern.sub(replacement, result)
+    return result
+
+
 DEFAULT_SYSTEM_PROMPT = """Ты — специализированный модуль коррекции устной речи для программиста.
 Твоя единственная задача — преобразовать распознанную речь в грамотный русский текст.
 
 ПРАВИЛА ОБРАБОТКИ:
 1. Устраняй заикания и повторы слов: «усилить усилить» -> «усилить», «в в ну в» -> «в».
 2. Исправляй оговорки и ложные старты: оставляй только финальную законченную мысль автора.
-3. ОБЯЗАТЕЛЬНО ставь знак вопроса '?', если фраза выражает вопрос, содержит сомнение или вопросительные слова (как, зачем, почему, где, когда, будет ли, можно ли).
-4. Восстанавливай английские IT-термины и команды:
+3. ОБЯЗАТЕЛЬНО ставь знак вопроса '?', если фраза выражает вопрос, сомнение, альтернативу («или ты просто...»), проверку («ты вообще это делал?») либо содержит вопросительные слова (как, зачем, почему, где, когда, будет ли, можно ли).
+4. Восстанавливай английские IT-термины и названия:
+   - висперт тайп / виспер тайп -> whisper-type
+   - гига эйм / гигаам -> GigaAM
    - по иплайны -> pipelines
    - пайплайны -> пайплайны
    - митинг энелист -> Meeting Analyst
@@ -47,6 +78,12 @@ DEFAULT_SYSTEM_PROMPT = """Ты — специализированный мод�
 Исходная речь: "зачем нам использовать второй движок если гигаам быстрее."
 Исправленный вариант: Зачем нам использовать второй движок, если GigaAM быстрее?
 
+Исходная речь: "ты вообще это где-то в постпроцессинге прописывал или ты просто сказал мне что сделал а на самом деле не сделал."
+Исправленный вариант: Ты вообще это где-то в постпроцессинге прописывал или ты просто сказал мне, что сделал, а на самом деле не сделал?
+
+Исходная речь: "я сейчас специально скажу висперт тайп это название нашего проекта а гига эйм это модель от сбера."
+Исправленный вариант: Я сейчас специально скажу whisper-type — это название нашего проекта, а GigaAM — это модель от Сбера.
+
 Исходная речь: "давай запустим эти по иплайны на сервере."
 Исправленный вариант: Давай запустим эти pipelines на сервере.
 
@@ -56,6 +93,7 @@ DEFAULT_SYSTEM_PROMPT = """Ты — специализированный мод�
 ОГРАНИЧЕНИЯ:
 - Язык вывода — строго русский (за исключением восстанавливаемых английских IT-терминов). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО переводить русские фразы на английский язык!
 - Если фраза содержит вопрос, в конце ОБЯЗАТЕЛЕН знак вопроса '?'.
+- Никогда не обрезай длинный текст — обрабатывай и выводи всё надиктованное сообщение целиком.
 - НЕ отвечай на вопросы. НЕ вступай в диалог.
 - ЗАПРЕЩЕНО добавлять комментарии («Вот исправление:»), теги reasoning или кавычки.
 - Выводи ТОЛЬКО исправленный текст."""
@@ -65,12 +103,12 @@ class BaseLLMBackend(ABC):
     """Абстрактный бэкенд инференса языковой модели."""
 
     @abstractmethod
-    def load(self, model_path: Optional[str] = None, n_ctx: int = 1024, n_gpu_layers: int = -1) -> bool:
+    def load(self, model_path: Optional[str] = None, n_ctx: int = 2048, n_gpu_layers: int = -1) -> bool:
         """Загрузка весов модели в VRAM с поддержкой автоскачивания (D-08)."""
         pass
 
     @abstractmethod
-    def generate(self, prompt: str, max_tokens: int = 128, temperature: float = 0.1) -> str:
+    def generate(self, prompt: str, max_tokens: int = 1024, temperature: float = 0.1) -> str:
         """Синхронная генерация ответа."""
         pass
 
@@ -98,7 +136,7 @@ class LlamaCppBackend(BaseLLMBackend):
         self._llm = None
         self._loaded = False
 
-    def load(self, model_path: Optional[str] = None, n_ctx: int = 1024, n_gpu_layers: int = -1) -> bool:
+    def load(self, model_path: Optional[str] = None, n_ctx: int = 2048, n_gpu_layers: int = -1) -> bool:
         try:
             import llama_cpp
         except ImportError:
@@ -140,7 +178,7 @@ class LlamaCppBackend(BaseLLMBackend):
             self._loaded = False
             return False
 
-    def generate(self, prompt: str, max_tokens: int = 128, temperature: float = 0.1) -> str:
+    def generate(self, prompt: str, max_tokens: int = 1024, temperature: float = 0.1) -> str:
         if not self._loaded or self._llm is None:
             raise RuntimeError("Бэкенд не инициализирован.")
         
@@ -149,7 +187,7 @@ class LlamaCppBackend(BaseLLMBackend):
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=0.9,
-            stop=["\n", "Исходная речь:", "<|im_end|>", "###"],
+            stop=["Исходная речь:", "<|im_end|>", "###", "<|endoftext|>"],
             echo=False
         )
         return output["choices"][0]["text"].strip()
@@ -175,11 +213,11 @@ class DummyPostProcessorBackend(BaseLLMBackend):
         self._loaded = False
         self.generate_calls = 0
 
-    def load(self, model_path: Optional[str] = None, n_ctx: int = 512, n_gpu_layers: int = -1) -> bool:
+    def load(self, model_path: Optional[str] = None, n_ctx: int = 2048, n_gpu_layers: int = -1) -> bool:
         self._loaded = True
         return True
 
-    def generate(self, prompt: str, max_tokens: int = 128, temperature: float = 0.1) -> str:
+    def generate(self, prompt: str, max_tokens: int = 1024, temperature: float = 0.1) -> str:
         self.generate_calls += 1
         # Извлекаем пользовательскую реплику из секции <|im_start|>user
         match = re.search(r'<\|im_start\|>user\s*?\n\s*?Исходная речь:\s*"(.*?)"', prompt, re.DOTALL)
@@ -209,6 +247,7 @@ class SmartPostProcessor:
     - Байпас одиночных слов (0 ms latency) (D-04)
     - Защиту от диалоговых галлюцинаций через Semantic Overlap Guard (D-03)
     - Синхронный прогрев при инициализации (D-04)
+    - Детерминированную нормализацию IT-терминов до и после LLM (D-07/D-09)
     """
 
     def __init__(
@@ -217,9 +256,9 @@ class SmartPostProcessor:
         model_path: Optional[str] = None,
         enabled: bool = True,
         timeout_sec: float = 2.5,
-        n_ctx: int = 1024,
+        n_ctx: int = 2048,
         temperature: float = 0.1,
-        max_tokens: int = 128,
+        max_tokens: int = 1024,
         system_prompt: Optional[str] = None,
         min_overlap_ratio: float = 0.40
     ):
@@ -322,17 +361,17 @@ class SmartPostProcessor:
         # 1. Быстрый байпас одиночных слов (D-04): 0 ms latency
         words = text_clean.split()
         if len(words) == 1 and not text_clean.endswith("?"):
-            return raw_text
+            return apply_project_terms(raw_text)
 
         # 2. Неблокирующий захват замка инференса (D-05)
         if not self._infer_lock.acquire(blocking=False):
             logger.warning("[POST-PROC-BUSY] Инференс занят предыдущей задачей. Мгновенный откат к сырому тексту.")
-            return raw_text
+            return apply_project_terms(raw_text)
 
         try:
             # 3. Аппаратная проверка VRAM Guard (D-01)
             if not self._check_vram_guard():
-                return raw_text
+                return apply_project_terms(raw_text)
 
             prompt = self._build_prompt(text_clean)
             
@@ -343,7 +382,7 @@ class SmartPostProcessor:
             # 5. Санитарная валидация: защита от пустых строк и циклического раздувания
             if not candidate or len(candidate) > len(text_clean) * 3:
                 logger.warning(f"[POST-PROC-REJECT] Раздувание вывода: '{candidate}'. Возврат оригинала.")
-                return raw_text
+                return apply_project_terms(raw_text)
 
             # 6. Алгоритмический Semantic Overlap Guard (D-03)
             overlap = self._calculate_overlap(text_clean, candidate)
@@ -352,13 +391,22 @@ class SmartPostProcessor:
                     f"[POST-PROC-CHATBOT-TRAP] Обнаружена галлюцинация чат-бота (Overlap {overlap:.2f} < {self.min_overlap_ratio}). "
                     f"Кандидат: '{candidate}'. Возврат оригинала."
                 )
-                return raw_text
+                return apply_project_terms(raw_text)
+
+            # 7. Финальная детерминированная постобработка терминов и знака вопроса
+            candidate = apply_project_terms(candidate)
+
+            # Эвристика вопросительной интонации (если вопрос в конце потерян)
+            question_triggers = [" или ты просто ", " или нет", " или это ", " ты вообще ", " вы вообще "]
+            candidate_lower = candidate.lower()
+            if any(trig in candidate_lower for trig in question_triggers) and not candidate.endswith("?"):
+                candidate = candidate.rstrip(".") + "?"
 
             return candidate
 
         except Exception as e:
             logger.error(f"Сбой SmartPostProcessor: {e}. Безопасный возврат сырого текста.")
-            return raw_text
+            return apply_project_terms(raw_text)
         finally:
             self._infer_lock.release()
 
@@ -377,7 +425,8 @@ def create_post_processor(config: Optional[dict] = None) -> SmartPostProcessor:
     enabled = sp_cfg.get("enabled", True)
     timeout_sec = sp_cfg.get("timeout_sec", 2.5)
     temperature = sp_cfg.get("temperature", 0.1)
-    n_ctx = sp_cfg.get("n_ctx", 1024)
+    n_ctx = sp_cfg.get("n_ctx", 2048)
+    max_tokens = sp_cfg.get("max_tokens", 1024)
     min_overlap = sp_cfg.get("min_overlap_ratio", 0.40)
 
     if backend_name == "dummy":
@@ -392,5 +441,6 @@ def create_post_processor(config: Optional[dict] = None) -> SmartPostProcessor:
         timeout_sec=timeout_sec,
         n_ctx=n_ctx,
         temperature=temperature,
+        max_tokens=max_tokens,
         min_overlap_ratio=min_overlap
     )

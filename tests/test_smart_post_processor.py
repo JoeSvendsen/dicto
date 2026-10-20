@@ -36,6 +36,8 @@ class TestSmartPostProcessorGoldenCorpus(unittest.TestCase):
             "мы работаем по регламенту тиэспи.": "Мы работаем по регламенту TSP.",
             "сделай гит коммит и отправь пуш в ветку мэйн.": "Сделай git commit и отправь push в ветку main.",
             "сохрани файл в интент эмди.": "Сохрани файл в intent.md.",
+            "я скажу висперт тайп это название нашего проекта а гига эйм это модель от сбера.": "Я скажу whisper-type — это название нашего проекта, а GigaAM — это модель от Сбера.",
+            "ты вообще это в постпроцессинге прописывал или ты просто сказал мне что сделал а на самом деле не сделал.": "Ты вообще это в постпроцессинге прописывал или ты просто сказал мне, что сделал, а на самом деле не сделал.",
             "Как настроить докер на винде?": "Для настройки Docker скачайте дистрибутив с официального сайта и настройте WSL2 окружение.",
         }
         self.backend = DummyPostProcessorBackend(responses=self.golden_responses)
@@ -219,6 +221,19 @@ class TestSmartPostProcessorGoldenCorpus(unittest.TestCase):
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
+
+    # TC-19: IT: whisper-type и GigaAM нормализация
+    def test_tc19_it_whisper_type_and_gigaam(self):
+        inp = "я скажу висперт тайп это название нашего проекта а гига эйм это модель от сбера."
+        res = self.processor.process(inp)
+        self.assertIn("whisper-type", res)
+        self.assertIn("GigaAM", res)
+
+    # TC-20: Альтернативный вопрос завершается знаком ?
+    def test_tc20_alternative_question_mark(self):
+        inp = "ты вообще это в постпроцессинге прописывал или ты просто сказал мне что сделал а на самом деле не сделал."
+        res = self.processor.process(inp)
+        self.assertTrue(res.endswith("?"), f"Ожидался знак '?' в конце: {res}")
 
 
 if __name__ == "__main__":
