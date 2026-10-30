@@ -53,6 +53,7 @@ from PIL import Image, ImageDraw, ImageFilter
 import winsound
 import asr_engines
 import post_processor as pp_module
+from ipc_server import FileTranscriptionServer
 
 # Р“Р»РѕР±Р°Р»СЊРЅС‹Р№ РїРµСЂРµС…РІР°С‚С‡РёРє РёСЃРєР»СЋС‡РµРЅРёР№ РґР»СЏ РІСЃРµС… РїРѕС‚РѕРєРѕРІ
 def _global_exception_handler(exctype, value, tb):
@@ -165,6 +166,9 @@ tray_icon = None
 calm_mode = False  # True = statisches Mic-Icon statt Electric Border
 post_processor = None  # РРЅСЃС‚Р°РЅСЃ SmartPostProcessor (D-01..D-08)
 _dashboard_toggle = threading.Event()  # Signal von Tray (Links-Klick) an tkinter-Thread
+_model_lock = threading.Lock()
+_live_dictation_active = threading.Event()
+_file_server = None
 
 
 def create_icon_idle():
@@ -1198,6 +1202,7 @@ def start_recording():
         return
 
     target_window = user32.GetForegroundWindow()
+    _live_dictation_active.set()
 
     # Sound VOR der Aufnahme (damit der Beep nicht mitaufgenommen wird)
     play_start_sound()
@@ -1238,6 +1243,7 @@ def stop_recording_and_transcribe():
     update_tray("Transkribiere...", create_icon_loading())
 
     if not audio_chunks:
+        _live_dictation_active.clear()
         update_tray_status_ready()
         return
 
@@ -1258,6 +1264,7 @@ def stop_recording_and_transcribe():
             pass
 
     if duration < 0.3:
+        _live_dictation_active.clear()
         update_tray_status_ready()
         return
 
@@ -1279,13 +1286,14 @@ def stop_recording_and_transcribe():
                 except Exception:
                     pass
 
-        text = engine_mgr.transcribe_with_fallback(
-            audio,
-            duration,
-            context,
-            log_fn=append_to_history,
-            notify_fn=on_fallback_notify,
-        )
+        with _model_lock:
+            text = engine_mgr.transcribe_with_fallback(
+                audio,
+                duration,
+                context,
+                log_fn=append_to_history,
+                notify_fn=on_fallback_notify,
+            )
         t_transcribe = time.time() - t_start
 
         # D-01: РЎР±СЂРѕСЃ РєСЌС€Р° PyTorch РїРѕСЃР»Рµ ASR РїРµСЂРµРґ Р·Р°РїСѓСЃРєРѕРј LLM
@@ -1340,6 +1348,8 @@ def stop_recording_and_transcribe():
 
     except Exception as e:
         append_to_history(f"[FEHLER] Transkription fehlgeschlagen: {e}")
+    finally:
+        _live_dictation_active.clear()
 
     update_tray_status_ready()
 
@@ -1375,6 +1385,9 @@ def engine_switch_hotkey_loop():
 
 
 def on_restart(icon, item):
+    global _file_server
+    if _file_server:
+        _file_server.stop()
     """Neustart ueber Tray-Menue: neue Instanz starten, dann aktuelle beenden.
 
     Verwendet pythonw (nicht cmd.exe) fuer den verzГ¶gerten Start,
@@ -1414,6 +1427,9 @@ def on_activate(icon, item):
 
 
 def on_quit(icon, item):
+    global _file_server
+    if _file_server:
+        _file_server.stop()
     """Beenden ueber Tray-Menue."""
     icon.stop()
     os._exit(0)
@@ -1469,6 +1485,29 @@ def main():
 
     model_thread = threading.Thread(target=load_model, daemon=True)
     model_thread.start()
+
+    def _notify_tray(title: str, msg: str, sound_type: str = 'asterisk'):
+        if tray_icon:
+            try:
+                tray_icon.notify(msg, title)
+            except Exception:
+                pass
+        try:
+            if sound_type == 'hand':
+                winsound.MessageBeep(winsound.MB_ICONHAND)
+            else:
+                winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        except Exception:
+            pass
+
+    global _file_server
+    _file_server = FileTranscriptionServer(
+        model_getter=lambda: engine_mgr.get_current_engine() if (engine_mgr and engine_mgr.get_current_engine().is_loaded) else None,
+        model_lock=_model_lock,
+        live_dictation_event=_live_dictation_active,
+        on_notify=_notify_tray
+    )
+    _file_server.start()
 
     # Tray-Icon blockiert den Hauptthread (muss so sein)
     try:
