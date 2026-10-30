@@ -19,12 +19,16 @@ BASE_KEY = r"Software\Classes\SystemFileAssociations"
 
 def get_command_line() -> str:
     """Генерирует экранированную командную строку запуска клиента."""
-    python_dir = os.path.dirname(sys.executable)
-    pythonw = os.path.join(python_dir, "pythonw.exe")
-    if not os.path.exists(pythonw):
-        pythonw = sys.executable
-
     script_dir = os.path.dirname(os.path.abspath(__file__))
+    venv_pythonw = os.path.join(script_dir, "venv", "Scripts", "pythonw.exe")
+    if os.path.exists(venv_pythonw):
+        pythonw = venv_pythonw
+    else:
+        python_dir = os.path.dirname(sys.executable)
+        pythonw = os.path.join(python_dir, "pythonw.exe")
+        if not os.path.exists(pythonw):
+            pythonw = sys.executable
+
     script_path = os.path.join(script_dir, "whisper-transcribe.py")
     return f'"{pythonw}" "{script_path}" "%1"'
 
