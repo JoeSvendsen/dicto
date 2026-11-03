@@ -1,7 +1,7 @@
 """
 post_processor.py - Модуль семантической постобработки распознанного текста.
 Обеспечивает устранение повторов, ложных стартов, восстановление IT-терминов
-и расстановку знаков вопроса через ультралегкую SLM (Qwen2.5-0.5B-Instruct).
+и расстановку знаков вопроса через ультралегкую SLM (Qwen2.5-1.5B/0.5B-Instruct).
 Полностью потокобезопасен, защищен от OOM и диалоговых галлюцинаций.
 """
 
@@ -15,10 +15,49 @@ import threading
 
 logger = logging.getLogger("SmartPostProcessor")
 
-DEFAULT_REPO_ID = "Qwen/Qwen2.5-0.5B-Instruct-GGUF"
-DEFAULT_FILENAME = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+DEFAULT_REPO_ID = "Qwen/Qwen2.5-1.5B-Instruct-GGUF"
+DEFAULT_FILENAME = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
 DEFAULT_MODEL_DIR = os.path.join(os.path.dirname(__file__), "models")
 MIN_FREE_VRAM_MB = 350.0  # Порог VRAM Guard для безопасного инференса (D-01)
+MIN_VRAM_PREFLIGHT_MB = 1400.0  # Pre-Flight порог для загрузки 1.5B модели (D-05)
+
+MODEL_REGISTRY: dict[str, dict[str, Any]] = {
+    "qwen2.5-1.5b": {
+        "repo_id": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+        "filename": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        "n_ctx": 2048,
+        "vram_mb": 1150.0,
+    },
+    "qwen2.5-0.5b": {
+        "repo_id": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+        "filename": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        "n_ctx": 4096,
+        "vram_mb": 400.0,
+    },
+}
+
+
+def resolve_model_path(path: Optional[str]) -> Optional[str]:
+    """Гарантирует абсолютный путь к модели независимо от CWD процесса."""
+    if not path:
+        return path
+    if os.path.isabs(path):
+        return path
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    return os.path.abspath(os.path.join(base_dir, path))
+
+
+def get_free_vram_mb() -> float:
+    """Возвращает объем свободной физической VRAM в мегабайтах."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            free_bytes, _ = torch.cuda.mem_get_info()
+            return free_bytes / (1024 * 1024)
+    except Exception:
+        pass
+    return float("inf")
+
 
 # Детерминированный словарь терминов проекта (D-07/D-09)
 PROJECT_TERMS = [
@@ -69,6 +108,123 @@ def clean_speech_stutters(text: str) -> str:
     return res
 
 
+# Защитные экраны ложных срабатываний (False Positives Shield)
+FP_SUBJECT_REGEX = re.compile(
+    r"^(?:я|мы|он|она|они|команда)\s+(?:знаю|знаем|выяснил|выяснили|уверен|уверены|помню|понял|разобрались)\b",
+    re.IGNORECASE,
+)
+FP_ELLIPTIC_REGEX = re.compile(
+    r"^(?:не\s+(?:знаю|знаем|помню|помним|уверен|уверены|в\s+курсе|понимаю|понимаем)|понятия\s+не\s+имею|без\s+понятия|трудно\s+сказать|неизвестно|непонятно|не\s+имеет\s+значения)\b",
+    re.IGNORECASE,
+)
+FP_INTRO_REGEX = re.compile(
+    r"^(?:как\s+(?:я\s+уже|мы\s+уже|вы\s+знаете|известно|правило|видите|минимум|всегда)|как\s+только|что\s+касается|потому\s+что|из-за\s+того\s+что)\b",
+    re.IGNORECASE,
+)
+FP_EXCLAMATION_REGEX = re.compile(
+    r"^(?:как|какой)\s+(?:же|прекрасно|здорово|бы|хорошо|чудесно|красиво)\b|\b(?:только\s+не|бы\s+мог\s+подумать|бы\s+подумал)\b",
+    re.IGNORECASE,
+)
+FP_TERMINAL_IMPERATIVE_REGEX = re.compile(
+    r",\s+и\s+(?:иди|сделай|закрой|беги|ложись|отправь|передай|напиши)\b[^.!?]*[.]?$",
+    re.IGNORECASE,
+)
+FP_SUBORDINATE_THAT_REGEX = re.compile(
+    r",\s+что\s+(?:я|мы|он|она|оно|они|это|все|всё)\b",
+    re.IGNORECASE,
+)
+
+# Вопросительные синтаксические конструкции
+QUESTION_STARTS_REGEX = re.compile(
+    r"^(?:как|зачем|почему|где|куда|откуда|когда|кто|что|сколько|чей|чья|чье|чьи|какой|какая|какое|какие|каков|какова|каково|каковы)\b",
+    re.IGNORECASE,
+)
+MODAL_QUESTION_REGEX = re.compile(
+    r"^(?:можно\s+ли|будет\s+ли|сможем\s+ли|стоит\s+ли|надо\s+ли|нужно\s+ли|есть\s+ли|было\s+ли|будут\s+ли|может\s+ли|могут\s+ли|удалось\s+ли)\b",
+    re.IGNORECASE,
+)
+POLITE_REQUEST_REGEX = re.compile(
+    r"^(?:не\s+)?(?:подскаж(?:и(?:те)?|ешь|ете)|скаж(?:и(?:те)?|ешь|ете)|поясн(?:и(?:те)?|ишь)|уточн(?:и(?:те)?|ишь)|посмотр(?:и(?:те)?|ишь)|провер(?:ь(?:те)?|ишь|ите)|знаешь|знаете)\b(?:,\s*|[^.!?;\n]{0,80}?[,:]?\s*)\b(?:где|куда|как|когда|ли|сколько|почему|какой|какая|какое|какие)\b",
+    re.IGNORECASE,
+)
+HYPOTHESIS_QUESTION_REGEX = re.compile(
+    r"^(?:а\s+что\s+если|что\s+если|а\s+если)\b",
+    re.IGNORECASE,
+)
+TAG_QUESTION_REGEX = re.compile(
+    r",\s*(?:верно|правильно|да|не\s+так\s+ли|ведь\s+так)\s*[.]?$",
+    re.IGNORECASE,
+)
+ALTERNATIVE_TAIL_REGEX = re.compile(
+    r"\b(?:или\s+(?:нет|как|что)|или\s+ты|или\s+вы)\s*[.]?$",
+    re.IGNORECASE,
+)
+CONVERSATIONAL_QUESTION_REGEX = re.compile(
+    r"\b(?:ты\s+вообще|вы\s+вообще|или\s+(?:ты|вы)\s+просто)\b",
+    re.IGNORECASE,
+)
+
+
+def apply_question_guard(text: str) -> str:
+    """
+    Детерминированный синтаксический Question Regex Guard (Уровень 2).
+    Анализирует структуру высказывания, отсекает ложные срабатывания (FP Shield)
+    и восстанавливает знак '?' для прямых, модальных, разделительных вопросов и вежливых просьб.
+    """
+    if not text or not text.strip():
+        return text
+
+    stripped = text.strip()
+    if stripped.endswith("?") or stripped.endswith("!"):
+        return text
+
+    # Разбиваем на предложения по границам пунктуации, чтобы анализировать финальную смысловую клаузу
+    sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', stripped) if s.strip()]
+    if not sentences:
+        return text
+
+    last_clause = sentences[-1]
+
+    # Быстрый байпас: короткие реплики (<= 1 слова) не трансформируются
+    words = last_clause.split()
+    if len(words) <= 1:
+        return text
+
+    # 1. Защитные экраны ложных срабатываний (False Positives Shield)
+    if FP_SUBJECT_REGEX.search(last_clause):
+        return text
+    if FP_ELLIPTIC_REGEX.search(last_clause):
+        return text
+    if FP_INTRO_REGEX.search(last_clause):
+        return text
+    if FP_EXCLAMATION_REGEX.search(last_clause):
+        return text
+    if FP_TERMINAL_IMPERATIVE_REGEX.search(last_clause):
+        return text
+    if FP_SUBORDINATE_THAT_REGEX.search(last_clause):
+        return text
+
+    # 2. Вопросительные синтаксические конструкции
+    is_question = (
+        QUESTION_STARTS_REGEX.search(last_clause) is not None
+        or MODAL_QUESTION_REGEX.search(last_clause) is not None
+        or POLITE_REQUEST_REGEX.search(last_clause) is not None
+        or HYPOTHESIS_QUESTION_REGEX.search(last_clause) is not None
+        or TAG_QUESTION_REGEX.search(last_clause) is not None
+        or ALTERNATIVE_TAIL_REGEX.search(last_clause) is not None
+        or CONVERSATIONAL_QUESTION_REGEX.search(last_clause) is not None
+    )
+
+    if is_question:
+        if text.rstrip().endswith("."):
+            trailing_whitespace = text[len(text.rstrip()):]
+            return text.rstrip()[:-1] + "?" + trailing_whitespace
+        else:
+            return text + "?"
+
+    return text
+
+
 DEFAULT_SYSTEM_PROMPT = """Ты — специализированный модуль коррекции устной речи для программиста.
 Твоя единственная задача — преобразовать распознанную речь в грамотный русский текст.
 
@@ -76,7 +232,7 @@ DEFAULT_SYSTEM_PROMPT = """Ты — специализированный мод�
 1. Устраняй заикания, повторы слов и оговорки: «мне мне» -> «мне», «первые первые» -> «первый», «одну одно» -> «одно», «всю весь» -> «весь».
 2. Исправляй обрывы на полуслове и самоперебивания: если автор сбился или сразу исправил слово («мы берем... точнее нет, создаем»), убирай ошибочный вариант.
 3. Сохраняй все смысловые предложения, мысли, факты и уточнения автора (например, «Ну там видеопамять относительно того, что сейчас.») — их удалять запрещено!
-4. ОБЯЗАТЕЛЬНО ставь знак вопроса '?', если фраза выражает вопрос, сомнение, альтернативу («или ты просто...»), проверку («ты вообще это делал?») либо содержит вопросительные слова (как, зачем, почему, где, когда, будет ли, можно ли).
+4. ОБЯЗАТЕЛЬНО ставь знак вопроса '?', если фраза выражает вопрос, сомнение, альтернативу («или ты просто...»), проверку («ты вообще это делал?», «мы встречаемся завтра, верно?»), косвенный вопрос или вежливую просьбу («подскажи, где...», «не подскажешь, сколько...», «поясни, как...»), либо содержит вопросительные слова (как, зачем, почему, где, когда, будет ли, можно ли).
 5. Восстанавливай английские IT-термины и названия:
    - висперт тайп / виспер тайп -> whisper-type
    - виспер -> Whisper
@@ -112,6 +268,15 @@ DEFAULT_SYSTEM_PROMPT = """Ты — специализированный мод�
 
 Исходная речь: "ты вообще это где-то в постпроцессинге прописывал или ты просто сказал мне что сделал а на самом деле не сделал."
 Исправленный вариант: Ты вообще это где-то в постпроцессинге прописывал или ты просто сказал мне, что сделал, а на самом деле не сделал?
+
+Исходная речь: "подскажи где лежит конфигурационный файл."
+Исправленный вариант: Подскажи, где лежит конфигурационный файл?
+
+Исходная речь: "не подскажешь сколько сейчас времени."
+Исправленный вариант: Не подскажешь, сколько сейчас времени?
+
+Исходная речь: "мы встречаемся завтра в десять верно."
+Исправленный вариант: Мы встречаемся завтра в десять, верно?
 
 Исходная речь: "я сейчас специально скажу висперт тайп это название нашего проекта."
 Исправленный вариант: Я сейчас специально скажу whisper-type — это название нашего проекта.
@@ -275,11 +440,12 @@ class SmartPostProcessor:
     Архитектурно защищенный оркестратор постобработки.
     Реализует:
     - Потокобезопасность через non-blocking threading.Lock (D-05)
-    - Аппаратный VRAM Guard (D-01)
+    - Аппаратный VRAM Guard и Pre-Flight Check (D-01, D-05)
     - Байпас одиночных слов (0 ms latency) (D-04)
     - Защиту от диалоговых галлюцинаций через Semantic Overlap Guard (D-03)
     - Синхронный прогрев при инициализации (D-04)
     - Детерминированную нормализацию IT-терминов до и после LLM (D-07/D-09)
+    - Двухуровневый синтаксический Question Regex Guard (Tier 2, безусловный терминальный шлюз)
     """
 
     def __init__(
@@ -292,7 +458,8 @@ class SmartPostProcessor:
         temperature: float = 0.1,
         max_tokens: int = 2048,
         system_prompt: Optional[str] = None,
-        min_overlap_ratio: float = 0.40
+        min_overlap_ratio: float = 0.40,
+        config: Optional[dict] = None,
     ):
         self.backend = backend
         self.model_path = model_path
@@ -303,6 +470,12 @@ class SmartPostProcessor:
         self.max_tokens = max_tokens
         self.system_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
         self.min_overlap_ratio = min_overlap_ratio
+        self.config = config or {}
+
+        self.active_model = self.config.get("model", "qwen2.5-1.5b")
+        self.active_path = resolve_model_path(self.model_path or self.config.get("model_path", "models/qwen2.5-1.5b-instruct-q4_k_m.gguf"))
+        self.fallback_path = resolve_model_path(self.config.get("fallback_model_path", "models/qwen2.5-0.5b-instruct-q4_k_m.gguf"))
+        self.effective_n_ctx = self.n_ctx
         
         self._ready_event = threading.Event()
         self._infer_lock = threading.Lock()
@@ -313,13 +486,70 @@ class SmartPostProcessor:
         return self._ready_event.is_set() and self.backend.is_loaded
 
     def initialize(self) -> bool:
-        """Последовательная загрузка и обязательный предпрогрев (D-02, D-04)."""
+        """Последовательная загрузка и обязательный предпрогрев (D-02, D-04, D-05, D-06)."""
         logger.info("Запуск последовательной инициализации SmartPostProcessor...")
-        success = self.backend.load(self.model_path, n_ctx=self.n_ctx)
+
+        target_model = self.config.get("model", "qwen2.5-1.5b")
+        model_path = resolve_model_path(self.model_path or self.config.get("model_path", "models/qwen2.5-1.5b-instruct-q4_k_m.gguf"))
+        fallback_path = resolve_model_path(self.config.get("fallback_model_path", "models/qwen2.5-0.5b-instruct-q4_k_m.gguf"))
+
+        active_model = target_model
+        active_path = model_path
+
+        # 2. VRAM Pre-Flight Check
+        free_vram = get_free_vram_mb()
+        if target_model == "qwen2.5-1.5b":
+            if free_vram < MIN_VRAM_PREFLIGHT_MB:
+                logger.warning(
+                    "[VRAM-PREFLIGHT-FALLBACK] Свободно лишь %.1f МБ VRAM (< %.1f МБ). "
+                    "Превентивное переключение на qwen2.5-0.5b во избежание паники CUDA-аллокатора.",
+                    free_vram, MIN_VRAM_PREFLIGHT_MB
+                )
+                active_model = "qwen2.5-0.5b"
+                active_path = fallback_path
+
+        # 3. Проверка физического наличия файла весов (только для LlamaCppBackend)
+        if isinstance(self.backend, LlamaCppBackend) and active_path and not os.path.exists(active_path):
+            if active_model != "qwen2.5-0.5b" and fallback_path and os.path.exists(fallback_path):
+                logger.warning(
+                    "[FALLBACK] Модель %s не найдена по пути %s. Откат на %s.",
+                    active_model, active_path, fallback_path
+                )
+                active_model = "qwen2.5-0.5b"
+                active_path = fallback_path
+
+        # 4. Динамическое определение n_ctx из реестра
+        effective_n_ctx = MODEL_REGISTRY.get(active_model, {}).get("n_ctx", self.n_ctx)
+
+        self.active_model = active_model
+        self.active_path = active_path
+        self.effective_n_ctx = effective_n_ctx
+
+        # 5. Инициализация бэкенда с защитой от сбоев
+        success = False
+        try:
+            success = self.backend.load(active_path, n_ctx=effective_n_ctx)
+        except Exception as exc:
+            logger.error("[LLAMA-INIT-ERROR] Сбой инициализации %s: %s. Попытка аварийного отката.", active_model, exc)
+            if active_model != "qwen2.5-0.5b" and fallback_path and os.path.exists(fallback_path):
+                active_model = "qwen2.5-0.5b"
+                active_path = fallback_path
+                effective_n_ctx = MODEL_REGISTRY["qwen2.5-0.5b"]["n_ctx"]
+                self.active_model = active_model
+                self.active_path = active_path
+                self.effective_n_ctx = effective_n_ctx
+                try:
+                    success = self.backend.load(active_path, n_ctx=effective_n_ctx)
+                except Exception as exc2:
+                    logger.error("[LLAMA-FALLBACK-ERROR] Аварийный откат на 0.5b не удался: %s", exc2)
+                    success = False
+            else:
+                success = False
+
         if success:
             self.warmup()
             self._ready_event.set()
-            logger.info("SmartPostProcessor успешно инициализирован и прогрет.")
+            logger.info("SmartPostProcessor успешно инициализирован и прогрет (%s, n_ctx=%d).", active_model, effective_n_ctx)
             return True
         else:
             logger.error("Не удалось загрузить бэкенд SmartPostProcessor.")
@@ -340,16 +570,10 @@ class SmartPostProcessor:
 
     def _check_vram_guard(self) -> bool:
         """Проверка запаса свободной физической VRAM (D-01)."""
-        try:
-            import torch
-            if torch.cuda.is_available():
-                free_bytes, total_bytes = torch.cuda.mem_get_info()
-                free_mb = free_bytes / (1024 * 1024)
-                if free_mb < MIN_FREE_VRAM_MB:
-                    logger.warning(f"[VRAM-GUARD] Недостаточно VRAM: доступно {free_mb:.1f} MB (требуется {MIN_FREE_VRAM_MB} MB). Fallback.")
-                    return False
-        except Exception:
-            pass  # Если torch недоступен, не блокируем
+        free_mb = get_free_vram_mb()
+        if free_mb < MIN_FREE_VRAM_MB:
+            logger.warning(f"[VRAM-GUARD] Недостаточно VRAM: доступно {free_mb:.1f} MB (требуется {MIN_FREE_VRAM_MB} MB). Fallback.")
+            return False
         return True
 
     def _calculate_overlap(self, input_text: str, output_text: str) -> float:
@@ -384,26 +608,27 @@ class SmartPostProcessor:
         Основная точка входа нормализации текста.
         Гарантирует 0 ms оверхед на одиночных словах, защиту от зависания пула потоков
         и мгновенный fallback на raw_text при любых нештатных ситуациях.
+        Вызов apply_question_guard является безусловным терминальным шлюзом во всех ветках возврата (D-04).
         """
         if not self.enabled or not self.is_ready or not raw_text or not raw_text.strip():
-            return raw_text
+            return apply_question_guard(raw_text)
 
         text_clean = raw_text.strip()
 
         # 1. Быстрый байпас одиночных слов (D-04): 0 ms latency
         words = text_clean.split()
         if len(words) == 1 and not text_clean.endswith("?"):
-            return clean_speech_stutters(apply_project_terms(raw_text))
+            return apply_question_guard(clean_speech_stutters(apply_project_terms(raw_text)))
 
         # 2. Неблокирующий захват замка инференса (D-05)
         if not self._infer_lock.acquire(blocking=False):
             logger.warning("[POST-PROC-BUSY] Инференс занят предыдущей задачей. Мгновенный откат к сырому тексту.")
-            return clean_speech_stutters(apply_project_terms(raw_text))
+            return apply_question_guard(clean_speech_stutters(apply_project_terms(raw_text)))
 
         try:
             # 3. Аппаратная проверка VRAM Guard (D-01)
             if not self._check_vram_guard():
-                return clean_speech_stutters(apply_project_terms(raw_text))
+                return apply_question_guard(clean_speech_stutters(apply_project_terms(raw_text)))
 
             prompt = self._build_prompt(text_clean)
             
@@ -414,7 +639,7 @@ class SmartPostProcessor:
             # 5. Санитарная валидация: защита от пустых строк и циклического раздувания
             if not candidate or len(candidate) > len(text_clean) * 3:
                 logger.warning(f"[POST-PROC-REJECT] Раздувание вывода: '{candidate}'. Возврат оригинала.")
-                return clean_speech_stutters(apply_project_terms(raw_text))
+                return apply_question_guard(clean_speech_stutters(apply_project_terms(raw_text)))
 
             # 6. Алгоритмический Semantic Overlap Guard (D-03)
             overlap = self._calculate_overlap(text_clean, candidate)
@@ -423,23 +648,17 @@ class SmartPostProcessor:
                     f"[POST-PROC-CHATBOT-TRAP] Обнаружена галлюцинация чат-бота (Overlap {overlap:.2f} < {self.min_overlap_ratio}). "
                     f"Кандидат: '{candidate}'. Возврат оригинала."
                 )
-                return clean_speech_stutters(apply_project_terms(raw_text))
+                return apply_question_guard(clean_speech_stutters(apply_project_terms(raw_text)))
 
-            # 7. Финальная детерминированная постобработка: очистка заиканий, терминов и знака вопроса
+            # 7. Финальная детерминированная постобработка: очистка заиканий, терминов и синтаксический Question Guard
             candidate = clean_speech_stutters(candidate)
             candidate = apply_project_terms(candidate)
 
-            # Эвристика вопросительной интонации (если вопрос в конце потерян)
-            question_triggers = [" или ты просто ", " или нет", " или это ", " ты вообще ", " вы вообще "]
-            candidate_lower = candidate.lower()
-            if any(trig in candidate_lower for trig in question_triggers) and not candidate.endswith("?"):
-                candidate = candidate.rstrip(".") + "?"
-
-            return candidate
+            return apply_question_guard(candidate)
 
         except Exception as e:
             logger.error(f"Сбой SmartPostProcessor: {e}. Безопасный возврат сырого текста.")
-            return clean_speech_stutters(apply_project_terms(raw_text))
+            return apply_question_guard(clean_speech_stutters(apply_project_terms(raw_text)))
         finally:
             self._infer_lock.release()
 
@@ -458,7 +677,7 @@ def create_post_processor(config: Optional[dict] = None) -> SmartPostProcessor:
     enabled = sp_cfg.get("enabled", True)
     timeout_sec = sp_cfg.get("timeout_sec", 2.5)
     temperature = sp_cfg.get("temperature", 0.1)
-    n_ctx = sp_cfg.get("n_ctx", 4096)
+    n_ctx = sp_cfg.get("n_ctx", 2048)
     max_tokens = sp_cfg.get("max_tokens", 2048)
     min_overlap = sp_cfg.get("min_overlap_ratio", 0.40)
 
@@ -475,5 +694,6 @@ def create_post_processor(config: Optional[dict] = None) -> SmartPostProcessor:
         n_ctx=n_ctx,
         temperature=temperature,
         max_tokens=max_tokens,
-        min_overlap_ratio=min_overlap
+        min_overlap_ratio=min_overlap,
+        config=sp_cfg,
     )
