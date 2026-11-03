@@ -77,8 +77,6 @@ if hasattr(threading, "excepthook"):
 # KONFIGURATION - Hier anpassen
 # ============================================================
 HOTKEY = "ctrl+alt+d"
-ENGINE_SWITCH_HOTKEY = "ctrl+alt+e"
-DEFAULT_ENGINE = "whisper"
 SAMPLE_RATE = 16000      # Whisper erwartet 16kHz
 MODEL_SIZE = "large-v3-turbo"  # Schneller (~3-5s statt ~12-16s), gute Qualitaet
 NO_SPEECH_THRESHOLD = None  # Deaktiviert (no_speech_prob ist bei Deutsch unzuverlaessig)
@@ -158,8 +156,6 @@ audio_chunks = []
 audio_overflow_count = 0
 audio_level = 0.0  # RMS-Pegel 0.0-1.0, wird in audio_callback aktualisiert
 model = None
-engine_mgr = None
-current_engine = "whisper"
 stream = None
 target_window = None
 tray_icon = None
@@ -277,15 +273,6 @@ def play_start_sound():
 def play_stop_sound():
     """Kurzer tiefer Ton = Aufnahme gestoppt."""
     winsound.Beep(500, 100)
-
-
-def play_engine_switch_sound():
-    """Aufsteigender Doppelton beim Umschalten des ASR-Engines."""
-    try:
-        winsound.Beep(700, 70)
-        winsound.Beep(1050, 90)
-    except Exception:
-        pass
 
 
 def play_ready_sound():
@@ -426,10 +413,9 @@ CONFIG_PATH = os.path.join(os.path.dirname(__file__), "whisper-config.json")
 
 def load_config() -> dict:
     """Config aus whisper-config.json laden. Gibt Defaults zurueck falls nicht vorhanden (D-06: Preserve Merge)."""
-    global calm_mode, current_engine
+    global calm_mode
     defaults = {
         "calm_mode": False,
-        "engine": "whisper",
         "smart_post_processing": {
             "enabled": True,
             "model": "qwen2.5-0.5b",
@@ -443,7 +429,6 @@ def load_config() -> dict:
     }
     if not os.path.exists(CONFIG_PATH):
         calm_mode = defaults["calm_mode"]
-        current_engine = defaults["engine"]
         return defaults
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -456,20 +441,15 @@ def load_config() -> dict:
                     if sub_k not in user_cfg[k]:
                         user_cfg[k][sub_k] = sub_v
         calm_mode = user_cfg.get("calm_mode", False)
-        current_engine = "whisper"
-        if current_engine not in ("whisper", "gigaam"):
-            current_engine = "whisper"
         return user_cfg
     except Exception:
         calm_mode = defaults["calm_mode"]
-        current_engine = defaults["engine"]
         return defaults
-
 
 def save_config(updates: dict = None):
     """
-    РќРµСЂР°Р·СЂСѓС€Р°СЋС‰РµРµ СЃРѕС…СЂР°РЅРµРЅРёРµ РЅР°СЃС‚СЂРѕРµРє: РѕР±СЉРµРґРёРЅСЏРµС‚ РѕР±РЅРѕРІР»РµРЅРёСЏ СЃ С‚РµРєСѓС‰РёРј С„Р°Р№Р»РѕРј,
-    СЃРѕС…СЂР°РЅСЏСЏ РІСЃРµ РЅРµРёР·РІРµСЃС‚РЅС‹Рµ Рё РІР»РѕР¶РµРЅРЅС‹Рµ РєР»СЋС‡Рё (D-06).
+    Неразрушающее сохранение настроек: объединяет обновления с текущим файлом,
+    сохраняя все неизвестные и вложенные ключи (D-06).
     """
     cfg = load_config()
     if updates:
@@ -480,28 +460,22 @@ def save_config(updates: dict = None):
                 cfg[k] = v
     else:
         cfg["calm_mode"] = calm_mode
-        cfg["engine"] = current_engine
+    # Удаляем ключ engine, если он остался от старых версий (D-05)
+    cfg.pop("engine", None)
     try:
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2, ensure_ascii=False)
     except Exception:
         pass
 
-
-def get_engine_display_name():
-    """Benutzerfreundlicher Name des aktuellen ASR-Engines."""
-    return "Whisper (OpenAI)" if current_engine == "whisper" else "GigaAM (РЎР±РµСЂ + Silero)"
-
-
 def update_tray_status_ready():
-    """Tray-Status auf 'Bereit' mit aktuellem Engine-Tag aktualisieren."""
-    eng_tag = "Whisper" if current_engine == "whisper" else "GigaAM"
+    """Tray-Status auf 'Bereit' aktualisieren."""
     if tray_icon:
         try:
             tray_icon.menu = build_tray_menu()
         except Exception:
             pass
-    update_tray(f"Bereit [{eng_tag}] (CTRL+ALT+D)", create_icon_idle())
+    update_tray("Bereit (CTRL+ALT+D)", create_icon_idle())
 
 
 def build_tray_menu():
@@ -515,53 +489,6 @@ def build_tray_menu():
         pystray.MenuItem("Перезапустить", on_restart),
         pystray.MenuItem("Выход", on_quit),
     )
-
-
-_switch_lock = threading.Lock()
-
-
-def switch_engine(engine_name: str, show_sound=True):
-    """Dynamisches Umschalten des ASR-Engines (whisper <-> gigaam) mit VRAM-Bereinigung."""
-    global current_engine, engine_mgr, model
-    if engine_mgr is None:
-        return
-    if current_engine == engine_name and engine_mgr.get_current_engine().is_loaded:
-        return
-
-    # Р—Р°С‰РёС‚Р° РѕС‚ РїР°СЂР°Р»Р»РµР»СЊРЅС‹С… РєР»РёРєРѕРІ
-    if not _switch_lock.acquire(blocking=False):
-        return
-
-    try:
-        try:
-            update_tray(f"Lade {engine_name.upper()}...", create_icon_loading())
-        except Exception:
-            pass
-
-        t0 = time.time()
-        engine_mgr.set_engine(engine_name)
-        current_engine = engine_name
-        model = engine_mgr.get_current_engine()
-        save_config()
-        elapsed = time.time() - t0
-        append_to_history(f"[ENGINE] РђРєС‚РёРІРЅС‹Р№ РґРІРёР¶РѕРє РїРµСЂРµРєР»СЋС‡РµРЅ РЅР°: {current_engine.upper()} Р·Р° {elapsed:.2f}s")
-        if show_sound:
-            play_engine_switch_sound()
-        if tray_icon:
-            try:
-                tray_icon.notify(f"Активный движок: {current_engine.upper()}", "Whisper-Type")
-            except Exception:
-                pass
-        update_tray_status_ready()
-    except Exception as e:
-        append_to_history(f"[FEHLER] Fehler beim Umschalten auf {engine_name}: {e}")
-        try:
-            update_tray_status_ready()
-        except Exception:
-            pass
-    finally:
-        _switch_lock.release()
-
 
 def ensure_autostart():
     """Registry Run-Key erstellen/aktualisieren + alte .lnk aufraeumen."""
@@ -1028,29 +955,9 @@ class RecordingOverlay:
         eng_btns = tk.Frame(main, bg=BG)
         eng_btns.pack(fill="x", pady=(0, 14))
 
-        btn = tk.Label(eng_btns, text="\u25cf Whisper (OpenAI large-v3-turbo)", font=("Segoe UI Semibold", 9),
+        btn = tk.Label(eng_btns, text="● Whisper (OpenAI large-v3-turbo)", font=("Segoe UI Semibold", 9),
                        fg="#22c55e", bg="#14301a", padx=10, pady=6)
         btn.pack(side="left", expand=True, fill="x")
-
-        # Aktions-Buttons
-        btns = tk.Frame(main, bg=BG)
-        eng_btns.pack(fill="x", pady=(0, 14))
-
-        def make_engine_card(parent, name, label, is_active):
-            bg_col = "#14301a" if is_active else BTN
-            fg_col = "#22c55e" if is_active else TEXT2
-            hover_col = "#1e4826" if is_active else BTN_HOVER
-            dot = "\u25cf " if is_active else "\u25cb "
-            btn = tk.Label(parent, text=dot + label, font=("Segoe UI Semibold", 9),
-                           fg=fg_col, bg=bg_col, padx=8, pady=6, cursor="hand2")
-            btn.pack(side="left", padx=(0, 6), expand=True, fill="x")
-            btn.bind("<Button-1>", lambda e: self._dash_switch_engine(name))
-            btn.bind("<Enter>", lambda e: btn.configure(bg=hover_col))
-            btn.bind("<Leave>", lambda e: btn.configure(bg=bg_col))
-            return btn
-
-        make_engine_card(eng_btns, "whisper", "Whisper", current_engine == "whisper")
-        make_engine_card(eng_btns, "gigaam", "GigaAM (РЎР±РµСЂ)", current_engine == "gigaam")
 
         # в”Ђв”Ђ Aktions-Buttons в”Ђв”Ђ
         btns = tk.Frame(main, bg=BG)
@@ -1118,13 +1025,6 @@ class RecordingOverlay:
         if step < total:
             self.root.after(18, self._dash_animate, x, w, h, y_end, y_start, step + 1)
 
-    def _dash_switch_engine(self, new_engine):
-        """Umschalten des ASR-Engines ueber Dashboard."""
-        if current_engine != new_engine:
-            threading.Thread(target=switch_engine, args=(new_engine,), daemon=True).start()
-            self._destroy_dashboard()
-            self.root.after(350, self._create_dashboard)
-
     def _dash_toggle_calm(self):
         """Calm Mode umschalten und Dashboard neu aufbauen."""
         global calm_mode
@@ -1147,18 +1047,17 @@ class RecordingOverlay:
 
 
 def load_model():
-    """ASR-Modell und SmartPostProcessor РїРѕСЃР»РµРґРѕРІР°С‚РµР»СЊРЅРѕ РїСЂРё СЃС‚Р°СЂС‚Рµ Р·Р°РіСЂСѓР·РёС‚СЊ (D-02)."""
-    global model, engine_mgr, post_processor
+    """ASR-Modell und SmartPostProcessor последовательно при старте загрузить (D-02)."""
+    global model, post_processor
     import traceback
     try:
         t0 = time.time()
-        engine_mgr = asr_engines.EngineManager(default_engine=current_engine)
-        engine_mgr.set_engine(current_engine)
-        model = engine_mgr.get_current_engine()
+        model = asr_engines.WhisperEngine(model_size=MODEL_SIZE, device="cuda", compute_type="int8_float16")
+        model.load()
         load_time = time.time() - t0
-        append_to_history(f"[STARTUP] Р”РІРёР¶РѕРє {current_engine.upper()} geladen in {load_time:.1f}s")
+        append_to_history(f"[STARTUP] Движок WHISPER geladen in {load_time:.1f}s")
 
-        # D-01: РЎР±СЂРѕСЃ РєСЌС€Р° PyTorch РїРµСЂРµРґ РёРЅРёС†РёР°Р»РёР·Р°С†РёРµР№ LLM
+        # Сброс кэша PyTorch перед инициализацией LLM
         try:
             import torch
             if torch.cuda.is_available():
@@ -1166,22 +1065,20 @@ def load_model():
         except Exception:
             pass
 
-        # D-02: РРЅРёС†РёР°Р»РёР·Р°С†РёСЏ Рё РїСЂРѕРіСЂРµРІ LLM
+        # Инициализация и прогрев LLM
         if post_processor:
             update_tray("Lade LLM...", create_icon_loading())
             t_llm_init = time.time()
             post_processor.initialize()
-            append_to_history(f"[STARTUP] SmartPostProcessor РіРѕС‚РѕРІ Р·Р° {time.time() - t_llm_init:.1f}s")
+            append_to_history(f"[STARTUP] SmartPostProcessor готов за {time.time() - t_llm_init:.1f}s")
 
         update_tray_status_ready()
         play_ready_sound()
     except Exception:
-        # Fehler in Logdatei schreiben (pythonw hat keine Konsole)
         log_path = os.path.join(os.path.dirname(__file__), "whisper-error.log")
         with open(log_path, "w", encoding="utf-8") as f:
             f.write(traceback.format_exc())
         update_tray("FEHLER - siehe whisper-error.log", create_icon_loading())
-
 
 def audio_callback(indata, frames, time_info, status):
     """Wird aufgerufen waehrend der Aufnahme."""
@@ -1287,12 +1184,10 @@ def stop_recording_and_transcribe():
                     pass
 
         with _model_lock:
-            text = engine_mgr.transcribe_with_fallback(
+            text = model.transcribe(
                 audio,
                 duration,
                 context,
-                log_fn=append_to_history,
-                notify_fn=on_fallback_notify,
             )
         t_transcribe = time.time() - t_start
 
@@ -1320,7 +1215,7 @@ def stop_recording_and_transcribe():
 
         # Performance-Log
         ratio = duration / t_transcribe if t_transcribe > 0 else 0
-        eng_tag = current_engine.upper()
+        eng_tag = "WHISPER"
         append_to_history(f"[PERF-{eng_tag}] {duration:.1f}s Audio в†’ {t_transcribe:.1f}s Transkription ({ratio:.1f}x Echtzeit)")
 
         if text:
@@ -1367,20 +1262,6 @@ def hotkey_loop():
         else:
             stop_recording_and_transcribe()
         while keyboard.is_pressed(HOTKEY):
-            time.sleep(0.01)
-
-
-def engine_switch_hotkey_loop():
-    """Keyboard-Loop fuer schnelles Umschalten des ASR-Engines (CTRL+ALT+E)."""
-    while engine_mgr is None:
-        time.sleep(0.1)
-
-    while True:
-        keyboard.wait(ENGINE_SWITCH_HOTKEY)
-        if not recording:
-            new_eng = "gigaam" if current_engine == "whisper" else "whisper"
-            threading.Thread(target=switch_engine, args=(new_eng,), daemon=True).start()
-        while keyboard.is_pressed(ENGINE_SWITCH_HOTKEY):
             time.sleep(0.01)
 
 
@@ -1479,9 +1360,6 @@ def main():
     hotkey_thread = threading.Thread(target=hotkey_loop, daemon=True)
     hotkey_thread.start()
 
-    # engine_switch_hotkey отключен - используется только стабильный Whisper
-    # engine_hotkey_thread = threading.Thread(target=engine_switch_hotkey_loop, daemon=True)
-    # engine_hotkey_thread.start()
 
     model_thread = threading.Thread(target=load_model, daemon=True)
     model_thread.start()
@@ -1502,7 +1380,7 @@ def main():
 
     global _file_server
     _file_server = FileTranscriptionServer(
-        model_getter=lambda: engine_mgr.get_current_engine() if (engine_mgr and engine_mgr.get_current_engine().is_loaded) else None,
+        model_getter=lambda: model if (model and model.is_loaded) else None,
         model_lock=_model_lock,
         live_dictation_event=_live_dictation_active,
         on_notify=_notify_tray
