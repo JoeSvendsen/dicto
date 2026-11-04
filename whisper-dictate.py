@@ -166,6 +166,11 @@ _model_lock = threading.Lock()
 _live_dictation_active = threading.Event()
 _file_server = None
 
+# Состояния записи, мьютекс и потокобезопасный Stop & Drain (D-01, D-02)
+_recording_lock = threading.Lock()
+_is_draining = False
+_is_transcribing = False
+
 
 def create_icon_idle():
     """Gruenes Icon = bereit."""
@@ -1080,13 +1085,36 @@ def load_model():
             f.write(traceback.format_exc())
         update_tray("FEHLER - siehe whisper-error.log", create_icon_loading())
 
+def apply_tail_fade_and_padding(
+    audio_raw: np.ndarray,
+    sample_rate: int = SAMPLE_RATE,
+    fade_samples: int = 160,
+    pad_sec: float = 0.25
+) -> np.ndarray:
+    """
+    Применяет 10 мс линейный Fade-Out (C0-непрерывность) и добавляет 250 мс тишины (D-04, H-04).
+    Предотвращает спектральное растекание и отсечение безударных согласных Silero VAD.
+    """
+    if len(audio_raw) == 0:
+        return np.zeros(int(sample_rate * pad_sec), dtype=np.float32)
+
+    audio_copy = audio_raw.copy().astype(np.float32)
+    fade_len = min(fade_samples, len(audio_copy))
+    if fade_len > 0:
+        fade_curve = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+        audio_copy[-fade_len:] = audio_copy[-fade_len:] * fade_curve
+
+    tail_padding = np.zeros(int(sample_rate * pad_sec), dtype=np.float32)
+    return np.concatenate([audio_copy, tail_padding])
+
+
 def audio_callback(indata, frames, time_info, status):
     """Wird aufgerufen waehrend der Aufnahme."""
     global audio_overflow_count, audio_level
     if status:
         # Input overflow = Audio-Daten gingen verloren (Buffer zu klein)
         audio_overflow_count += 1
-    if recording:
+    if recording or _is_draining:
         audio_chunks.append(indata.copy())
         # RMS-Pegel fuer Orb-Animation berechnen (0.0-1.0)
         audio_level = min(1.0, np.sqrt(np.mean(indata**2)) * 5.0)
@@ -1095,44 +1123,73 @@ def audio_callback(indata, frames, time_info, status):
 def start_recording():
     """Aufnahme starten."""
     global recording, audio_chunks, audio_overflow_count, stream, target_window
-    if recording:
-        return
+    with _recording_lock:
+        if recording or _is_draining or _is_transcribing:
+            return
 
-    target_window = user32.GetForegroundWindow()
-    _live_dictation_active.set()
+        target_window = user32.GetForegroundWindow()
+        _live_dictation_active.set()
 
-    # Sound VOR der Aufnahme (damit der Beep nicht mitaufgenommen wird)
-    play_start_sound()
+        # Sound VOR der Aufnahme (damit der Beep nicht mitaufgenommen wird)
+        play_start_sound()
 
-    audio_chunks = []
-    audio_overflow_count = 0
-    recording = True
-    stream = sd.InputStream(
-        samplerate=SAMPLE_RATE,
-        channels=1,
-        dtype="float32",
-        callback=audio_callback,
-        blocksize=1024,
-        latency="high",
-    )
-    stream.start()
+        audio_chunks = []
+        audio_overflow_count = 0
+        recording = True
+
+        try:
+            stream = sd.InputStream(
+                samplerate=SAMPLE_RATE,
+                channels=1,
+                dtype="float32",
+                callback=audio_callback,
+                blocksize=512,
+                latency="low",
+            )
+        except (sd.PortAudioError, Exception) as e:
+            try:
+                from datetime import datetime
+                log_path = os.path.join(os.path.dirname(__file__), "whisper-history.log")
+                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(f"[{timestamp}] Low latency audio init failed ({e}), falling back to default latency.\n")
+            except Exception:
+                pass
+            stream = sd.InputStream(
+                samplerate=SAMPLE_RATE,
+                channels=1,
+                dtype="float32",
+                callback=audio_callback,
+                blocksize=1024,
+                latency=None,
+            )
+        stream.start()
 
     update_tray("Aufnahme...", create_icon_recording())
 
 
 def stop_recording_and_transcribe():
     """Aufnahme stoppen, transkribieren, Text einfuegen."""
-    global recording, stream, audio_level
-    if not recording:
-        return
+    global recording, stream, audio_level, _is_draining, _is_transcribing
+    with _recording_lock:
+        if not recording or _is_draining or _is_transcribing:
+            return
 
-    recording = False
-    audio_level = 0.0
+        recording = False
+        _is_draining = True
+        audio_level = 0.0
 
-    if stream:
-        stream.stop()
-        stream.close()
+    try:
+        if stream:
+            stream.stop()
+            stream.close()
+    except Exception as e:
+        pass
+    finally:
         stream = None
+        with _recording_lock:
+            _is_draining = False
+            _is_transcribing = True
 
     # Sound NACH dem Stoppen (Aufnahme ist bereits beendet)
     play_stop_sound()
@@ -1140,13 +1197,18 @@ def stop_recording_and_transcribe():
     update_tray("Transkribiere...", create_icon_loading())
 
     if not audio_chunks:
+        with _recording_lock:
+            _is_transcribing = False
         _live_dictation_active.clear()
         update_tray_status_ready()
         return
 
     chunk_count = len(audio_chunks)
-    audio = np.concatenate(audio_chunks, axis=0).flatten()
-    duration = len(audio) / SAMPLE_RATE
+    audio_raw = np.concatenate(audio_chunks, axis=0).flatten()
+    duration = len(audio_raw) / SAMPLE_RATE
+
+    # 10 мс линейное затухание (160 сэмплов) и 250 мс тишины (H-04)
+    audio = apply_tail_fade_and_padding(audio_raw, SAMPLE_RATE, 160, 0.25)
 
     # Overflow-Warnung ins Log schreiben
     if audio_overflow_count > 0:
@@ -1161,6 +1223,8 @@ def stop_recording_and_transcribe():
             pass
 
     if duration < 0.3:
+        with _recording_lock:
+            _is_transcribing = False
         _live_dictation_active.clear()
         update_tray_status_ready()
         return
@@ -1191,15 +1255,7 @@ def stop_recording_and_transcribe():
             )
         t_transcribe = time.time() - t_start
 
-        # D-01: РЎР±СЂРѕСЃ РєСЌС€Р° PyTorch РїРѕСЃР»Рµ ASR РїРµСЂРµРґ Р·Р°РїСѓСЃРєРѕРј LLM
-        try:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
-
-        # РЎРµРјР°РЅС‚РёС‡РµСЃРєР°СЏ РїРѕСЃС‚РѕР±СЂР°Р±РѕС‚РєР° С‡РµСЂРµР· SmartPostProcessor (D-01..D-05)
+        # Семантическая постобработка через SmartPostProcessor (D-01..D-05)
         if post_processor and post_processor.enabled and post_processor.is_ready and text:
             t_llm_start = time.time()
             try:
@@ -1221,7 +1277,11 @@ def stop_recording_and_transcribe():
         if text:
             if target_window:
                 user32.SetForegroundWindow(target_window)
-                time.sleep(0.02)  # Optimiert (vorher 0.1s)
+                for _ in range(8):
+                    if user32.GetForegroundWindow() == target_window:
+                        break
+                    time.sleep(0.005)
+                time.sleep(0.015)
 
             old_clipboard = ""
             try:
@@ -1244,6 +1304,8 @@ def stop_recording_and_transcribe():
     except Exception as e:
         append_to_history(f"[FEHLER] Transkription fehlgeschlagen: {e}")
     finally:
+        with _recording_lock:
+            _is_transcribing = False
         _live_dictation_active.clear()
 
     update_tray_status_ready()

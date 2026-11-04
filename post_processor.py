@@ -332,6 +332,7 @@ class LlamaCppBackend(BaseLLMBackend):
         self.filename = filename
         self._llm = None
         self._loaded = False
+        self.last_finish_reason: Optional[str] = None
 
     def load(self, model_path: Optional[str] = None, n_ctx: int = 4096, n_gpu_layers: int = -1) -> bool:
         try:
@@ -387,7 +388,9 @@ class LlamaCppBackend(BaseLLMBackend):
             stop=["Исходная речь:", "<|im_end|>", "###", "<|endoftext|>"],
             echo=False
         )
-        return output["choices"][0]["text"].strip()
+        choice = output["choices"][0]
+        self.last_finish_reason = choice.get("finish_reason")
+        return choice["text"].strip()
 
     def unload(self) -> None:
         if self._llm is not None:
@@ -405,10 +408,12 @@ class LlamaCppBackend(BaseLLMBackend):
 class DummyPostProcessorBackend(BaseLLMBackend):
     """Тестовый мок-бэкенд для Ahead-of-Time TDD верификации."""
 
-    def __init__(self, responses: Optional[Dict[str, str]] = None):
+    def __init__(self, responses: Optional[Dict[str, str]] = None, finish_reason: str = "stop"):
         self.responses = responses or {}
         self._loaded = False
         self.generate_calls = 0
+        self.last_finish_reason: Optional[str] = finish_reason
+        self.last_max_tokens: Optional[int] = None
 
     def load(self, model_path: Optional[str] = None, n_ctx: int = 4096, n_gpu_layers: int = -1) -> bool:
         self._loaded = True
@@ -416,6 +421,7 @@ class DummyPostProcessorBackend(BaseLLMBackend):
 
     def generate(self, prompt: str, max_tokens: int = 2048, temperature: float = 0.1) -> str:
         self.generate_calls += 1
+        self.last_max_tokens = max_tokens
         # Извлекаем пользовательскую реплику из секции <|im_start|>user
         match = re.search(r'<\|im_start\|>user\s*?\n\s*?Исходная речь:\s*"(.*?)"', prompt, re.DOTALL)
         if match:
@@ -593,6 +599,10 @@ class SmartPostProcessor:
         intersection = in_tokens.intersection(out_tokens)
         return max(len(intersection) / len(in_tokens), len(intersection) / len(out_tokens))
 
+    def calculate_max_tokens(self, word_count: int) -> int:
+        """Динамический расчет max_tokens под длину фразы для устранения latency (H-03)."""
+        return min(self.max_tokens, max(64, int(word_count * 3.5) + 40))
+
     def _build_prompt(self, raw_text: str) -> str:
         """Формирование контекстного запроса с Few-Shot защитой (D-03)."""
         return (
@@ -632,9 +642,20 @@ class SmartPostProcessor:
 
             prompt = self._build_prompt(text_clean)
             
-            # 4. Вызов генерации
-            candidate = self.backend.generate(prompt, max_tokens=self.max_tokens, temperature=self.temperature)
+            # 4. Вызов генерации с динамическим max_tokens (D-02 / H-03)
+            word_count = len(text_clean.split())
+            effective_max_tokens = self.calculate_max_tokens(word_count)
+            candidate = self.backend.generate(prompt, max_tokens=effective_max_tokens, temperature=self.temperature)
             candidate = candidate.strip().strip('"').strip("'")
+
+            # 4.1. Защита от срезания текста по finish_reason == 'length' (H-03)
+            finish_reason = getattr(self.backend, "last_finish_reason", None)
+            if finish_reason == "length":
+                logger.warning(
+                    f"[POST-PROC-TRUNCATED] SLM output truncated (max_tokens={effective_max_tokens}, finish_reason='length'). "
+                    f"Falling back to raw transcription."
+                )
+                return apply_question_guard(clean_speech_stutters(apply_project_terms(raw_text)))
 
             # 5. Санитарная валидация: защита от пустых строк и циклического раздувания
             if not candidate or len(candidate) > len(text_clean) * 3:

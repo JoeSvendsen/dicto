@@ -86,7 +86,10 @@ class WhisperEngine:
             language="ru",
             beam_size=1,  # Greedy search
             vad_filter=True,
-            vad_parameters=dict(min_silence_duration_ms=500),
+            vad_parameters=dict(
+                min_silence_duration_ms=500,
+                speech_pad_ms=400,
+            ),
             condition_on_previous_text=False,
             initial_prompt=initial_prompt,
         )
