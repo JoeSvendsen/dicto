@@ -484,16 +484,20 @@ def get_recent_logs(max_entries=20):
 
 
 def update_tray(status_text, icon_img):
-    """Tray-Icon und Tooltip aktualisieren."""
+    """Tray-Icon und Tooltip aktualisieren (abgesichert gegen Windows 128-char Limit)."""
     if tray_icon:
-        tray_icon.icon = icon_img
-        dict_count, edit_count, total_sec = get_today_stats()
-        total_actions = dict_count + edit_count
-        stats = ""
-        if total_actions > 0:
-            minutes = total_sec / 60
-            stats = f" | Сегодня: {total_actions}x, {minutes:.1f} мин"
-        tray_icon.title = f"WhisperType AI - {status_text}{stats}"
+        try:
+            tray_icon.icon = icon_img
+            dict_count, edit_count, total_sec = get_today_stats()
+            total_actions = dict_count + edit_count
+            stats = ""
+            if total_actions > 0:
+                minutes = total_sec / 60
+                stats = f" | {total_actions}x, {minutes:.1f} мин"
+            raw_title = f"WhisperType - {status_text}{stats}"
+            tray_icon.title = raw_title[:120]
+        except Exception:
+            pass
 
 
 def play_start_sound():
