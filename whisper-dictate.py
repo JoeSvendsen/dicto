@@ -696,7 +696,7 @@ def update_tray_status_ready():
             tray_icon.menu = build_tray_menu()
         except Exception:
             pass
-    update_tray("Bereit (CTRL+ALT+D)", create_icon_idle())
+    update_tray("Bereit (D: Ctrl+Alt+D / F: Ctrl+Alt+F)", create_icon_idle())
 
 
 def build_tray_menu():
@@ -704,7 +704,11 @@ def build_tray_menu():
     return pystray.Menu(
         pystray.MenuItem("Панель управления (Dashboard)", on_activate, default=True),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Движок: Whisper (OpenAI large-v3-turbo)", lambda icon, item: None, enabled=False),
+        pystray.MenuItem("Диктовка: Ctrl+Alt+D", lambda icon, item: None, enabled=False),
+        pystray.MenuItem("Правка текста: Ctrl+Alt+F", lambda icon, item: None, enabled=False),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("STT: Whisper large-v3-turbo", lambda icon, item: None, enabled=False),
+        pystray.MenuItem("SLM: Qwen 2.5 (Voice Edit)", lambda icon, item: None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Спокойный режим (Calm Mode)", on_toggle_calm, checked=lambda item: calm_mode),
         pystray.MenuItem("Перезапустить", on_restart),
@@ -1067,8 +1071,14 @@ class RecordingOverlay:
         tk.Label(status_f, text=status_text, font=("Segoe UI", 10),
                  fg=TEXT2, bg=BG).pack(side="left")
 
-        tk.Label(status_f, text="CTRL+ALT+D", font=("Consolas", 9),
-                 fg=TEXT3, bg=BG).pack(side="right")
+        hk_frame = tk.Frame(status_f, bg=BG)
+        hk_frame.pack(side="right")
+        tk.Label(hk_frame, text="D: ", font=("Segoe UI", 8), fg=TEXT3, bg=BG).pack(side="left")
+        tk.Label(hk_frame, text="Ctrl+Alt+D", font=("Consolas", 8, "bold"), fg=TEXT2, bg=BG).pack(side="left")
+        tk.Label(hk_frame, text="  F: ", font=("Segoe UI", 8), fg=TEXT3, bg=BG).pack(side="left")
+        tk.Label(hk_frame, text="Ctrl+Alt+F", font=("Consolas", 8, "bold"), fg="#a78bfa", bg=BG).pack(side="left")
+
+
 
         # в”Ђв”Ђ Trennlinie в”Ђв”Ђ
         tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(0, 16))
@@ -1120,6 +1130,7 @@ class RecordingOverlay:
 
         tk.Label(history_hdr, text="click to copy", font=("Segoe UI", 8),
                  fg=TEXT3, bg=BG).pack(side="right")
+
 
         if logs:
             from datetime import datetime
@@ -1187,15 +1198,26 @@ class RecordingOverlay:
         eng_header = tk.Frame(main, bg=BG)
         eng_header.pack(fill="x", pady=(0, 6))
 
-        tk.Label(eng_header, text="ASR ENGINE", font=("Segoe UI Semibold", 9),
+        tk.Label(eng_header, text="ENGINES (STT & SLM)", font=("Segoe UI Semibold", 9),
                  fg=TEXT3, bg=BG).pack(side="left")
 
         eng_btns = tk.Frame(main, bg=BG)
         eng_btns.pack(fill="x", pady=(0, 14))
 
-        btn = tk.Label(eng_btns, text="● Whisper (OpenAI large-v3-turbo)", font=("Segoe UI Semibold", 9),
-                       fg="#22c55e", bg="#14301a", padx=10, pady=6)
-        btn.pack(side="left", expand=True, fill="x")
+        btn_asr = tk.Label(eng_btns, text="● Whisper Turbo", font=("Segoe UI Semibold", 8),
+                           fg="#22c55e", bg="#14301a", padx=6, pady=6)
+        btn_asr.pack(side="left", expand=True, fill="x", padx=(0, 4))
+
+        slm_model_name = "Qwen 2.5"
+        if post_processor and hasattr(post_processor, "active_model"):
+            slm_model_name = "Qwen 2.5-1.5B" if "1.5b" in getattr(post_processor, "active_model", "") else "Qwen 2.5-0.5B"
+
+        btn_slm = tk.Label(eng_btns, text=f"● {slm_model_name} (Voice Edit)", font=("Segoe UI Semibold", 8),
+                           fg="#a78bfa", bg="#261b40", padx=6, pady=6)
+        btn_slm.pack(side="left", expand=True, fill="x", padx=(4, 0))
+
+
+
 
         # в”Ђв”Ђ Aktions-Buttons в”Ђв”Ђ
         btns = tk.Frame(main, bg=BG)
