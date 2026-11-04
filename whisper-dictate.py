@@ -241,15 +241,25 @@ def is_text_in_clipboard() -> bool:
     except Exception:
         return True
 
+def play_voice_edit_start_sound():
+    """Двухтональный восходящий перелив готовности к команде Voice Edit (650 Гц -> 900 Гц)."""
+    try:
+        winsound.Beep(650, 60)
+        time.sleep(0.015)
+        winsound.Beep(920, 80)
+    except Exception:
+        pass
+
+
 def capture_selected_text(config: Optional[dict] = None) -> Optional[VoiceEditContext]:
     """
     Выполняется СТРОГО в изолированном worker thread (D-04).
-    Захватывает текущее текстовое выделение активного окна.
+    Захватывает текущее текстовое выделение активного окна с программным снятием Alt/Ctrl.
     """
     cfg = config or {}
     ve_cfg = cfg.get("voice_edit", {})
-    timeout_ms = ve_cfg.get("capture_timeout_ms", 120)
-    poll_step_ms = ve_cfg.get("capture_poll_interval_ms", 15)
+    timeout_ms = ve_cfg.get("capture_timeout_ms", 350)
+    poll_step_ms = ve_cfg.get("capture_poll_interval_ms", 20)
     max_chars = ve_cfg.get("max_selected_chars", 3500)
     low_beep_freq = ve_cfg.get("low_beep_frequency_hz", 300)
     low_beep_dur = ve_cfg.get("low_beep_duration_ms", 200)
@@ -258,6 +268,7 @@ def capture_selected_text(config: Optional[dict] = None) -> Optional[VoiceEditCo
     if win32gui is not None:
         target_hwnd = win32gui.GetForegroundWindow()
         if not target_hwnd or not win32gui.IsWindow(target_hwnd):
+            append_to_history("[VOICE-EDIT-FAIL] Нет активного целевого окна")
             return None
 
     # Определение формата буфера перед вмешательством
@@ -265,11 +276,38 @@ def capture_selected_text(config: Optional[dict] = None) -> Optional[VoiceEditCo
     original_clipboard = safe_clipboard_paste() if has_text else None
     is_non_text = not has_text
 
-    # Очистка буфера для детекции события Ctrl+C
+    # Очистка буфера для надежной детекции нового Ctrl+C
     safe_clipboard_copy("")
 
-    # Эмуляция Ctrl+C
-    keyboard.send("ctrl+c")
+    # Программное снятие зажатых клавиш Alt и Ctrl (устраняет конфликт Ctrl+Alt+C)
+    VK_MENU = 0x12       # Alt
+    VK_CONTROL = 0x11    # Ctrl
+    VK_C = 0x43          # 'C'
+    KEYEVENTF_KEYUP = 0x0002
+
+    try:
+        user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+        user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+    except Exception:
+        pass
+
+    try:
+        keyboard.release('alt')
+        keyboard.release('ctrl')
+    except Exception:
+        pass
+
+    time.sleep(0.04)  # Краткая пауза, чтобы Windows сняла состояние клавиш
+
+    # Посылаем чистое Ctrl+C
+    try:
+        user32.keybd_event(VK_CONTROL, 0, 0, 0)
+        user32.keybd_event(VK_C, 0, 0, 0)
+        time.sleep(0.02)
+        user32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
+        user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+    except Exception:
+        keyboard.send("ctrl+c")
 
     start_time = time.time()
     captured_text = ""
@@ -282,6 +320,7 @@ def capture_selected_text(config: Optional[dict] = None) -> Optional[VoiceEditCo
 
     # Если ничего не скопировано: предупреждающий сигнал и откат
     if not captured_text or not captured_text.strip():
+        append_to_history(f"[VOICE-EDIT-FAIL] Не удалось скопировать выделенный текст (буфер пуст после {timeout_ms}ms)")
         try:
             winsound.Beep(low_beep_freq, low_beep_dur)
         except Exception:
@@ -294,6 +333,9 @@ def capture_selected_text(config: Optional[dict] = None) -> Optional[VoiceEditCo
     if len(captured_text) > max_chars:
         captured_text = captured_text[:max_chars]
 
+    preview_clean = captured_text[:40].replace('\n', ' ')
+    append_to_history(f"[VOICE-EDIT-READY] Захвачен текст ({len(captured_text)} симв.): '{preview_clean}...'")
+
     return VoiceEditContext(
         selected_text=captured_text,
         target_hwnd=target_hwnd,
@@ -302,6 +344,7 @@ def capture_selected_text(config: Optional[dict] = None) -> Optional[VoiceEditCo
         created_at=time.time(),
         mode=DictationMode.VOICE_EDIT
     )
+
 
 def _handle_paste_focus_failure(transformed_text: str, beep_freq: int, beep_dur: int):
     """Аварийное сохранение текста в буфер без отправки Ctrl+V и звуковое предупреждение (D-01)."""
@@ -1421,7 +1464,7 @@ def audio_callback(indata, frames, time_info, status):
         audio_level = min(1.0, np.sqrt(np.mean(indata**2)) * 5.0)
 
 
-def start_recording():
+def start_recording(play_sound: bool = True):
     """Aufnahme starten."""
     global recording, audio_chunks, audio_overflow_count, stream, target_window
     with _recording_lock:
@@ -1432,7 +1475,8 @@ def start_recording():
         _live_dictation_active.set()
 
         # Sound VOR der Aufnahme (damit der Beep nicht mitaufgenommen wird)
-        play_start_sound()
+        if play_sound:
+            play_start_sound()
 
         audio_chunks = []
         audio_overflow_count = 0
@@ -1661,7 +1705,8 @@ def _toggle_voice_edit_worker():
         _current_mode = DictationMode.VOICE_EDIT
         if overlay:
             overlay.set_theme_color(cfg.get("voice_edit", {}).get("overlay_color", "#8b5cf6"))
-        start_recording()
+        play_voice_edit_start_sound()
+        start_recording(play_sound=False)
     else:
         stop_recording_and_transcribe()
 
