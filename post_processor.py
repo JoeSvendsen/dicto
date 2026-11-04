@@ -225,6 +225,60 @@ def apply_question_guard(text: str) -> str:
     return text
 
 
+# ---------------------------------------------------------------------------
+# Voice Edit Mode (Ctrl+Alt+F) Core: Системный промпт и двухфазная санитизация
+# ---------------------------------------------------------------------------
+TRANSFORMATION_SYSTEM_PROMPT = """Ты — высокоточный локальный движок редактирования текста в реальном времени.
+Твоя задача: применить голосовую инструкцию пользователя к переданному фрагменту текста.
+
+СТРОЖАЙШИЕ ПРАВИЛА:
+1. Выведи ТОЛЬКО итоговый трансформированный текст. Никаких вступлений, пояснений, комментариев, вежливостей.
+2. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО добавлять мета-фразы: "Вот исправленный текст:", "Конечно:", "Изменения применены:", "Result:".
+3. Если исходный текст был фрагментом кода или имел определенные отступы/переносы строк — сохрани точный стиль форматирования, отступы и синтаксис.
+4. Не оборачивай результат в тройные кавычки (```), если сам исходный текст не содержал Markdown-блока кода.
+5. Если инструкция просит исправить стиль, ошибки, переформулировать или изменить структуру — измени текст строго по инструкции.
+6. Если инструкция противоречива или бессмысленна — верни исходный текст без изменений."""
+
+
+def sanitize_transformation_response(response: str, original_text: str) -> str:
+    """
+    Двухфазная очистка ответа SLM:
+    1. Срезание паразитных преамбул и вводных фраз.
+    2. Удаление парных внешних Markdown-блоков (```lang ... ```), если оригинал их не имел.
+    3. Синхронизация завершающих переводов строк (\n).
+    """
+    if not response:
+        return original_text
+
+    text = response.strip()
+
+    # 1. Удаление паразитных разговорных префиксов
+    text = re.sub(
+        r"^(?:конечно|вот|результат|исправленный вариант|готово|изменено|here is|sure|transformed text|result)[\s\S]*?:\s*",
+        "",
+        text,
+        flags=re.IGNORECASE
+    )
+
+    # 2. Двухфазная зачистка парных Markdown-блоков кода
+    original_has_fences = original_text.strip().startswith("```")
+    if not original_has_fences:
+        if text.startswith("```"):
+            text = re.sub(r"^```[a-zA-Z0-9_\-\+\#]*\s*\r?\n?", "", text)
+        if text.endswith("```"):
+            text = re.sub(r"\r?\n?```\s*$", "", text)
+
+    # 3. Синхронизация концевых переносов строк
+    orig_ends_with_newline = original_text.endswith("\n") or original_text.endswith("\r\n")
+    if not orig_ends_with_newline:
+        text = text.rstrip("\r\n")
+    else:
+        if not (text.endswith("\n") or text.endswith("\r\n")):
+            text = text + ("\r\n" if "\r\n" in original_text else "\n")
+
+    return text
+
+
 DEFAULT_SYSTEM_PROMPT = """Ты — специализированный модуль коррекции устной речи для программиста.
 Твоя единственная задача — преобразовать распознанную речь в грамотный русский текст.
 
@@ -422,6 +476,12 @@ class DummyPostProcessorBackend(BaseLLMBackend):
     def generate(self, prompt: str, max_tokens: int = 2048, temperature: float = 0.1) -> str:
         self.generate_calls += 1
         self.last_max_tokens = max_tokens
+        # Поддержка распознавания Voice Edit промптов
+        match_ve = re.search(r'<instruction>\s*(.*?)\s*</instruction>', prompt, re.DOTALL)
+        if match_ve:
+            inst = match_ve.group(1).strip()
+            if inst in self.responses:
+                return self.responses[inst]
         # Извлекаем пользовательскую реплику из секции <|im_start|>user
         match = re.search(r'<\|im_start\|>user\s*?\n\s*?Исходная речь:\s*"(.*?)"', prompt, re.DOTALL)
         if match:
@@ -482,6 +542,10 @@ class SmartPostProcessor:
         self.active_path = resolve_model_path(self.model_path or self.config.get("model_path", "models/qwen2.5-1.5b-instruct-q4_k_m.gguf"))
         self.fallback_path = resolve_model_path(self.config.get("fallback_model_path", "models/qwen2.5-0.5b-instruct-q4_k_m.gguf"))
         self.effective_n_ctx = self.n_ctx
+
+        ve_cfg = self.config.get("voice_edit", {})
+        self.voice_edit_max_tokens = int(ve_cfg.get("max_tokens", self.config.get("voice_edit_max_tokens", 1200)))
+        self.max_selected_chars = int(ve_cfg.get("max_selected_chars", self.config.get("max_selected_chars", 3500)))
         
         self._ready_event = threading.Event()
         self._infer_lock = threading.Lock()
@@ -683,6 +747,65 @@ class SmartPostProcessor:
         finally:
             self._infer_lock.release()
 
+    def calculate_transform_max_tokens(self, selected_text: str, instruction: str) -> int:
+        """Динамический расчет max_tokens под Voice Edit с лимитом voice_edit_max_tokens (D-03)."""
+        sel_words = len(selected_text.split())
+        inst_words = len(instruction.split())
+        estimated_tokens = int(sel_words * 1.5) + int(inst_words * 2.0) + 128
+        return min(self.voice_edit_max_tokens, max(128, estimated_tokens))
+
+    def transform(
+        self,
+        selected_text: str,
+        instruction: str,
+        timeout_sec: Optional[float] = None
+    ) -> str:
+        """
+        Трансформация выделенного текста по голосовой инструкции (Voice Edit Mode).
+        Защищен от OOM (D-03), гонок инференса (D-02) и Markdown-артефактов (D-05).
+        """
+        if not selected_text or not selected_text.strip():
+            return selected_text
+        if not instruction or not instruction.strip():
+            return selected_text
+
+        # 1. Защита VRAM: усечение до safe limit
+        if len(selected_text) > self.max_selected_chars:
+            logger.warning(
+                "[VOICE-EDIT-VRAM] Длина выделения (%d) превышает %d. Безопасное усечение.",
+                len(selected_text), self.max_selected_chars
+            )
+            selected_text = selected_text[:self.max_selected_chars]
+
+        # 2. Неблокирующий захват замка инференса
+        acquired = self._infer_lock.acquire(blocking=False)
+        if not acquired:
+            logger.warning("[VOICE-EDIT-BUSY] Замок инференса занят. Fallback к исходному тексту.")
+            return selected_text
+
+        try:
+            max_tok = self.calculate_transform_max_tokens(selected_text, instruction)
+            user_content = (
+                f"<source_text>\n{selected_text}\n</source_text>\n\n"
+                f"<instruction>\n{instruction}\n</instruction>"
+            )
+            prompt = (
+                f"<|im_start|>system\n{TRANSFORMATION_SYSTEM_PROMPT}<|im_end|>\n"
+                f"<|im_start|>user\n{user_content}<|im_end|>\n"
+                f"<|im_start|>assistant\n"
+            )
+            raw_result = self.backend.generate(
+                prompt=prompt,
+                max_tokens=max_tok,
+                temperature=0.1,
+            )
+            return sanitize_transformation_response(raw_result, selected_text)
+        except Exception as e:
+            logger.error("[VOICE-EDIT-ERROR] Ошибка трансформации SLM: %s. Возврат оригинала.", e)
+            return selected_text
+        finally:
+            self._infer_lock.release()
+
     def toggle(self) -> bool:
         """Переключение активности модуля."""
         self.enabled = not self.enabled
@@ -692,7 +815,9 @@ class SmartPostProcessor:
 def create_post_processor(config: Optional[dict] = None) -> SmartPostProcessor:
     """Фабричная функция создания SmartPostProcessor из словаря конфигурации."""
     cfg = config or {}
-    sp_cfg = cfg.get("smart_post_processing", {})
+    sp_cfg = dict(cfg.get("smart_post_processing", {}))
+    if "voice_edit" in cfg:
+        sp_cfg["voice_edit"] = cfg["voice_edit"]
     backend_name = sp_cfg.get("backend", "llama_cpp")
     model_path = sp_cfg.get("model_path", None)
     enabled = sp_cfg.get("enabled", True)

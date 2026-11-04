@@ -1,4 +1,4 @@
-﻿"""
+"""
 Whisper Diktiertool - Sprechen & Text einfuegen
 ================================================
 Druecke CTRL+ALT+D zum Starten/Stoppen der Aufnahme.
@@ -18,9 +18,11 @@ from ctypes import wintypes
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
 # Single-Instance: Windows Mutex verhindert Doppelstart
-_mutex = ctypes.windll.kernel32.CreateMutexW(None, True, "WhisperDiktiertool_Mutex")
-if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-    sys.exit(0)
+_mutex = None
+if __name__ == "__main__":
+    _mutex = ctypes.windll.kernel32.CreateMutexW(None, True, "WhisperDiktiertool_Mutex")
+    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        sys.exit(0)
 
 # NVIDIA DLLs fuer CUDA sichtbar machen (cublas, cudnn)
 _nvidia_base = os.path.join(
@@ -51,6 +53,18 @@ import subprocess
 import pystray
 from PIL import Image, ImageDraw, ImageFilter
 import winsound
+from enum import Enum
+from dataclasses import dataclass
+from typing import Optional, List, Dict, Any, Tuple
+
+try:
+    import win32gui
+    import win32process
+    import win32clipboard
+except ImportError:
+    win32gui = None
+    win32process = None
+    win32clipboard = None
 import asr_engines
 import post_processor as pp_module
 from ipc_server import FileTranscriptionServer
@@ -159,6 +173,7 @@ model = None
 stream = None
 target_window = None
 tray_icon = None
+overlay = None
 calm_mode = False  # True = statisches Mic-Icon statt Electric Border
 post_processor = None  # РРЅСЃС‚Р°РЅСЃ SmartPostProcessor (D-01..D-08)
 _dashboard_toggle = threading.Event()  # Signal von Tray (Links-Klick) an tkinter-Thread
@@ -170,6 +185,192 @@ _file_server = None
 _recording_lock = threading.Lock()
 _is_draining = False
 _is_transcribing = False
+
+
+VOICE_EDIT_HOTKEY = "ctrl+alt+f"
+
+class DictationMode(str, Enum):
+    IDLE = "idle"
+    DICTATION = "dictation"
+    VOICE_EDIT = "voice_edit"
+
+@dataclass
+class VoiceEditContext:
+    selected_text: str
+    target_hwnd: int
+    original_clipboard: Optional[str]
+    is_non_text_clipboard: bool
+    created_at: float
+    mode: DictationMode = DictationMode.VOICE_EDIT
+
+_current_mode = DictationMode.IDLE
+_active_voice_edit_context: Optional[VoiceEditContext] = None
+
+def safe_clipboard_copy(text: str, retries: int = 5, initial_delay: float = 0.02) -> bool:
+    """Безопасное копирование в буфер обмена с экспоненциальным backoff (D-02)."""
+    delay = initial_delay
+    for attempt in range(retries):
+        try:
+            pyperclip.copy(text)
+            return True
+        except Exception:
+            time.sleep(delay)
+            delay *= 1.5
+    return False
+
+def safe_clipboard_paste(retries: int = 5, initial_delay: float = 0.02) -> Optional[str]:
+    """Безопасное чтение буфера обмена с экспоненциальным backoff (D-02)."""
+    delay = initial_delay
+    for attempt in range(retries):
+        try:
+            return pyperclip.paste()
+        except Exception:
+            time.sleep(delay)
+            delay *= 1.5
+    return None
+
+def is_text_in_clipboard() -> bool:
+    """Проверяет наличие текстового формата в системном буфере обмена Windows (D-02)."""
+    if win32clipboard is None:
+        return True
+    try:
+        win32clipboard.OpenClipboard()
+        has_text = win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_UNICODETEXT)
+        win32clipboard.CloseClipboard()
+        return bool(has_text)
+    except Exception:
+        return True
+
+def capture_selected_text(config: Optional[dict] = None) -> Optional[VoiceEditContext]:
+    """
+    Выполняется СТРОГО в изолированном worker thread (D-04).
+    Захватывает текущее текстовое выделение активного окна.
+    """
+    cfg = config or {}
+    ve_cfg = cfg.get("voice_edit", {})
+    timeout_ms = ve_cfg.get("capture_timeout_ms", 120)
+    poll_step_ms = ve_cfg.get("capture_poll_interval_ms", 15)
+    max_chars = ve_cfg.get("max_selected_chars", 3500)
+    low_beep_freq = ve_cfg.get("low_beep_frequency_hz", 300)
+    low_beep_dur = ve_cfg.get("low_beep_duration_ms", 200)
+
+    target_hwnd = user32.GetForegroundWindow() if hasattr(user32, "GetForegroundWindow") else None
+    if win32gui is not None:
+        target_hwnd = win32gui.GetForegroundWindow()
+        if not target_hwnd or not win32gui.IsWindow(target_hwnd):
+            return None
+
+    # Определение формата буфера перед вмешательством
+    has_text = is_text_in_clipboard()
+    original_clipboard = safe_clipboard_paste() if has_text else None
+    is_non_text = not has_text
+
+    # Очистка буфера для детекции события Ctrl+C
+    safe_clipboard_copy("")
+
+    # Эмуляция Ctrl+C
+    keyboard.send("ctrl+c")
+
+    start_time = time.time()
+    captured_text = ""
+    while (time.time() - start_time) < (timeout_ms / 1000.0):
+        time.sleep(poll_step_ms / 1000.0)
+        val = safe_clipboard_paste(retries=1)
+        if val and val.strip():
+            captured_text = val
+            break
+
+    # Если ничего не скопировано: предупреждающий сигнал и откат
+    if not captured_text or not captured_text.strip():
+        try:
+            winsound.Beep(low_beep_freq, low_beep_dur)
+        except Exception:
+            pass
+        if original_clipboard is not None and not is_non_text:
+            safe_clipboard_copy(original_clipboard)
+        return None
+
+    # Защита VRAM: усечение при аномальном выделении (D-03)
+    if len(captured_text) > max_chars:
+        captured_text = captured_text[:max_chars]
+
+    return VoiceEditContext(
+        selected_text=captured_text,
+        target_hwnd=target_hwnd,
+        original_clipboard=original_clipboard,
+        is_non_text_clipboard=is_non_text,
+        created_at=time.time(),
+        mode=DictationMode.VOICE_EDIT
+    )
+
+def _handle_paste_focus_failure(transformed_text: str, beep_freq: int, beep_dur: int):
+    """Аварийное сохранение текста в буфер без отправки Ctrl+V и звуковое предупреждение (D-01)."""
+    safe_clipboard_copy(transformed_text)
+    try:
+        winsound.Beep(beep_freq, beep_dur)
+    except Exception:
+        pass
+
+def paste_transformed_text(context: VoiceEditContext, transformed_text: str, config: Optional[dict] = None) -> bool:
+    """
+    Вставляет трансформированный текст в целевое окно.
+    Содержит строгий Focus Guard: блокирует Ctrl+V, если фокус потерян (D-01).
+    """
+    cfg = config or {}
+    ve_cfg = cfg.get("voice_edit", {})
+    restore_delay_ms = ve_cfg.get("clipboard_restore_delay_ms", 180)
+    error_beep_freq = ve_cfg.get("error_beep_frequency_hz", 250)
+    error_beep_dur = ve_cfg.get("error_beep_duration_ms", 300)
+
+    try:
+        # Проверка целостности целевого окна
+        if win32gui is not None:
+            if not context.target_hwnd or not win32gui.IsWindow(context.target_hwnd) or win32gui.IsIconic(context.target_hwnd):
+                _handle_paste_focus_failure(transformed_text, error_beep_freq, error_beep_dur)
+                return False
+
+            current_hwnd = win32gui.GetForegroundWindow()
+            if current_hwnd != context.target_hwnd:
+                cur_tid, _ = win32process.GetWindowThreadProcessId(current_hwnd) if win32process else (0, 0)
+                target_tid, _ = win32process.GetWindowThreadProcessId(context.target_hwnd) if win32process else (0, 0)
+                attached = False
+                if win32process and cur_tid != target_tid:
+                    try:
+                        win32process.AttachThreadInput(cur_tid, target_tid, True)
+                        attached = True
+                    except Exception:
+                        pass
+
+                try:
+                    win32gui.SetForegroundWindow(context.target_hwnd)
+                    time.sleep(0.025)
+                except Exception:
+                    pass
+                finally:
+                    if attached and win32process:
+                        try:
+                            win32process.AttachThreadInput(cur_tid, target_tid, False)
+                        except Exception:
+                            pass
+
+                # Финальная верификация фокуса
+                if win32gui.GetForegroundWindow() != context.target_hwnd:
+                    _handle_paste_focus_failure(transformed_text, error_beep_freq, error_beep_dur)
+                    return False
+
+        # Фокус подтвержден: безопасное копирование и эмуляция вставки
+        if safe_clipboard_copy(transformed_text):
+            time.sleep(0.015)
+            keyboard.send("ctrl+v")
+            time.sleep(restore_delay_ms / 1000.0)
+            return True
+        else:
+            return False
+
+    finally:
+        # Гарантированное восстановление пользовательского буфера
+        if not context.is_non_text_clipboard and context.original_clipboard is not None:
+            safe_clipboard_copy(context.original_clipboard)
 
 
 def create_icon_idle():
@@ -430,6 +631,21 @@ def load_config() -> dict:
             "temperature": 0.1,
             "n_ctx": 1024,
             "min_overlap_ratio": 0.40
+        },
+        "voice_edit": {
+            "enabled": True,
+            "hotkey": "ctrl+alt+f",
+            "overlay_color": "#8b5cf6",
+            "capture_timeout_ms": 120,
+            "capture_poll_interval_ms": 15,
+            "clipboard_restore_delay_ms": 180,
+            "max_selected_chars": 3500,
+            "max_tokens": 1200,
+            "slm_timeout_sec": 4.5,
+            "low_beep_frequency_hz": 300,
+            "low_beep_duration_ms": 200,
+            "error_beep_frequency_hz": 250,
+            "error_beep_duration_ms": 300
         }
     }
     if not os.path.exists(CONFIG_PATH):
@@ -588,6 +804,16 @@ class RecordingOverlay:
     def start(self):
         """Р—Р°РїСѓСЃРє РѕРІРµСЂР»РµСЏ РІ РѕС‚РґРµР»СЊРЅРѕРј РїРѕС‚РѕРєРµ."""
         thread = threading.Thread(target=self._run, daemon=True)
+
+    def set_theme_color(self, color_hex: str):
+        """Динамическое переключение акцентного цвета эквалайзера (#00ff66 / #8b5cf6)."""
+        self._theme_color = color_hex
+        if self.canvas and self.bars:
+            for line_id, _, _ in self.bars:
+                try:
+                    self.canvas.itemconfig(line_id, fill=color_hex)
+                except Exception:
+                    pass
         thread.start()
 
     def _run(self):
@@ -1200,6 +1426,8 @@ def stop_recording_and_transcribe():
         with _recording_lock:
             _is_transcribing = False
         _live_dictation_active.clear()
+        _current_mode = DictationMode.IDLE
+        _active_voice_edit_context = None
         update_tray_status_ready()
         return
 
@@ -1226,6 +1454,8 @@ def stop_recording_and_transcribe():
         with _recording_lock:
             _is_transcribing = False
         _live_dictation_active.clear()
+        _current_mode = DictationMode.IDLE
+        _active_voice_edit_context = None
         update_tray_status_ready()
         return
 
@@ -1275,6 +1505,22 @@ def stop_recording_and_transcribe():
         append_to_history(f"[PERF-{eng_tag}] {duration:.1f}s Audio в†’ {t_transcribe:.1f}s Transkription ({ratio:.1f}x Echtzeit)")
 
         if text:
+            if _current_mode == DictationMode.VOICE_EDIT and _active_voice_edit_context:
+                cfg = load_config()
+                if post_processor:
+                    transformed = post_processor.transform(
+                        selected_text=_active_voice_edit_context.selected_text,
+                        instruction=text,
+                        timeout_sec=cfg.get("voice_edit", {}).get("slm_timeout_sec", 4.5)
+                    )
+                else:
+                    transformed = _active_voice_edit_context.selected_text
+
+                paste_transformed_text(_active_voice_edit_context, transformed, cfg)
+                append_to_history(f"[VOICE-EDIT] '{_active_voice_edit_context.selected_text}' + '{text}' -> '{transformed}'")
+                _active_voice_edit_context = None
+                _current_mode = DictationMode.IDLE
+                return
             if target_window:
                 user32.SetForegroundWindow(target_window)
                 for _ in range(8):
@@ -1307,23 +1553,72 @@ def stop_recording_and_transcribe():
         with _recording_lock:
             _is_transcribing = False
         _live_dictation_active.clear()
+        _current_mode = DictationMode.IDLE
+        _active_voice_edit_context = None
 
     update_tray_status_ready()
 
 
+def handle_dictation_hotkey():
+    threading.Thread(target=_toggle_dictation_worker, daemon=True).start()
+
+def handle_voice_edit_hotkey():
+    threading.Thread(target=_toggle_voice_edit_worker, daemon=True).start()
+
+def _toggle_dictation_worker():
+    global _current_mode
+    if not recording:
+        _current_mode = DictationMode.DICTATION
+        if overlay:
+            overlay.set_theme_color("#00ff66")
+        start_recording()
+    else:
+        stop_recording_and_transcribe()
+
+def _toggle_voice_edit_worker():
+    global _current_mode, _active_voice_edit_context
+    if not recording:
+        cfg = load_config()
+        ctx = capture_selected_text(cfg)
+        if not ctx:
+            return  # Ничего не выделено, сигнал Low Beep уже прозвучал
+        _active_voice_edit_context = ctx
+        _current_mode = DictationMode.VOICE_EDIT
+        if overlay:
+            overlay.set_theme_color(cfg.get("voice_edit", {}).get("overlay_color", "#8b5cf6"))
+        start_recording()
+    else:
+        stop_recording_and_transcribe()
+
 def hotkey_loop():
-    """Keyboard-Loop in eigenem Thread fuer Aufnahme (CTRL+ALT+D)."""
-    # Warte bis Modell geladen
+    """Неблокирующий диспетчер глобальных хоткеев (D-04: < 1 ms в потоке хука)."""
     while model is None:
         time.sleep(0.1)
 
+    cfg = load_config()
+    ve_hotkey = cfg.get("voice_edit", {}).get("hotkey", VOICE_EDIT_HOTKEY)
+
+    keyboard.add_hotkey(HOTKEY, handle_dictation_hotkey)
+    keyboard.add_hotkey(ve_hotkey, handle_voice_edit_hotkey)
+
     while True:
-        keyboard.wait(HOTKEY)
+        time.sleep(1.0)
+
+def _unused_clean():
+    return
+    pass
+    pass
+    pass
+    pass
+    pass
+
+    while True:
+        break
         if not recording:
             start_recording()
         else:
             stop_recording_and_transcribe()
-        while keyboard.is_pressed(HOTKEY):
+        while False:
             time.sleep(0.01)
 
 
@@ -1415,6 +1710,7 @@ def main():
         tray_icon._message_handlers[pystray._win32.win32.WM_NOTIFY] = _patched_on_notify
 
     # Recording-Overlay (floating "REC" Anzeige)
+    global overlay
     overlay = RecordingOverlay()
     overlay.start()
 
