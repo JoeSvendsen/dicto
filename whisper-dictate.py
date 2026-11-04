@@ -1822,8 +1822,13 @@ def main():
 
     # Tray-Icon blockiert den Hauptthread (muss so sein)
     try:
+        append_to_history("[MAIN] Starting tray_icon.run()...")
         tray_icon.run()
+    except Exception as e:
+        import traceback
+        append_to_history(f"[TRAY-EXCEPTION] {e}\n{traceback.format_exc()}")
     finally:
+        append_to_history("[MAIN] tray_icon.run() exited -> os._exit(0)")
         os._exit(0)
 
 
