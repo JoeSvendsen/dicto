@@ -70,7 +70,7 @@
 ## Порядок выполнения по конвейеру TSP
 - [x] **Этап 1:** `Smart Post-Processing 2.0` (Qwen2.5-1.5B, Regex Guard, пунктуация пауз) — **ВЫПОЛНЕНО (100% GREEN, 62 теста)**.
 - [x] **Этап 2:** `Voice Edit Hotkey Ctrl+Alt+F` (Захват выделения, Alt Guard, SLM Transformation, Focus Guard, редизайн Dashboard) — **ВЫПОЛНЕНО (100% GREEN)**.
-- [ ] **Этап 3:** `AI Lookup & Floating Popup (Умный перевод и объяснение нередактируемого текста)` — **ЗАПЛАНИРОВАНО**.
+- [x] **Этап 3:** `AI Lookup & Floating Popup (Умный перевод и объяснение нередактируемого текста)` — **ВЫПОЛНЕНО (100% GREEN, 89 тестов)**.
 
 ---
 

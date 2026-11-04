@@ -279,6 +279,51 @@ def sanitize_transformation_response(response: str, original_text: str) -> str:
     return text
 
 
+
+
+# ---------------------------------------------------------------------------
+# AI Lookup Mode (Ctrl+Alt+T) Core: Системный промпт и динамическая санитизация
+# ---------------------------------------------------------------------------
+LOOKUP_SYSTEM_PROMPT = """Ты — персональный интеллектуальный ассистент быстрого анализа и перевода контекста.
+Тебе предоставлен выделенный пользователем фрагмент текста (CONTEXT) и устная инструкция (INSTRUCTION).
+
+ПРАВИЛА ОТВЕТА:
+1. Отвечай СТРОГО по существу запроса пользователя.
+2. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО добавлять мета-информацию, приветствия, вежливые клише или вступительные фразы ("Вот ваш перевод:", "Конечно, перевожу:", "Вот анализ ошибки:").
+3. Если INSTRUCTION требует перевода (или является дефолтной) — выведи ТОЛЬКО высококачественный перевод с сохранением терминологии.
+4. Если INSTRUCTION требует объяснения или поиска ошибки — дай четкий, структурированный и краткий ответ (буллеты, код-блоки).
+5. Язык ответа: русский (если в INSTRUCTION явно не запрошен другой язык)."""
+
+
+def sanitize_lookup_response(raw_text: str) -> str:
+    """
+    Санитизация ответа SLM в режиме AI Lookup:
+    1. Срезание преамбул ("Вот перевод:", "Перевод:", "Ответ:", "Analysis:", "Here is...").
+    2. Очистка внешних обрамляющих кавычек, если модель обернула весь ответ.
+    3. Нормализация пробелов и переносов строк.
+    """
+    if not raw_text:
+        return ""
+    text = raw_text.strip()
+    text = re.sub(
+        r"^(?:вот\s+(?:ваш\s+)?(?:перевод|ответ|анализ)|конечно(?:\s*!)?|перевод|ответ|результат|here\s+is(?:\s+the)?(?:\s+translation)?|sure|analysis)[\s\S]*?:\s*",
+        "",
+        text,
+        flags=re.IGNORECASE
+    )
+    if (text.startswith('"') and text.endswith('"')) or (text.startswith('«') and text.endswith('»')):
+        text = text[1:-1].strip()
+    return text.strip()
+
+
+def calculate_lookup_max_tokens(selected_text: str, instruction: str, base_max_tokens: int = 1024) -> int:
+    """Динамический расчет max_tokens под AI Lookup с защитой от переполнения VRAM."""
+    sel_words = len(selected_text.split())
+    inst_words = len(instruction.split())
+    estimated = int(sel_words * 2.0) + int(inst_words * 2.5) + 256
+    return min(base_max_tokens, max(128, estimated))
+
+
 DEFAULT_SYSTEM_PROMPT = """Ты — специализированный модуль коррекции устной речи для программиста.
 Твоя единственная задача — преобразовать распознанную речь в грамотный русский текст.
 
@@ -546,6 +591,9 @@ class SmartPostProcessor:
         ve_cfg = self.config.get("voice_edit", {})
         self.voice_edit_max_tokens = int(ve_cfg.get("max_tokens", self.config.get("voice_edit_max_tokens", 1200)))
         self.max_selected_chars = int(ve_cfg.get("max_selected_chars", self.config.get("max_selected_chars", 3500)))
+        ai_cfg = self.config.get("ai_lookup", {})
+        self.lookup_max_tokens = int(ai_cfg.get("max_tokens", self.config.get("lookup_max_tokens", 1024)))
+        self.lookup_default_action = ai_cfg.get("default_action", "Переведи на русский язык")
         
         self._ready_event = threading.Event()
         self._infer_lock = threading.Lock()
@@ -806,6 +854,64 @@ class SmartPostProcessor:
         finally:
             self._infer_lock.release()
 
+    def is_slm_available(self) -> bool:
+        """Проверяет доступность и готовность модели SLM к инференсу (D-05)."""
+        return bool(self.enabled and self.is_ready and self.backend and self.backend.is_loaded)
+
+    def lookup(
+        self,
+        selected_text: str,
+        instruction: str = "",
+        default_action: str = "Переведи на русский язык",
+        lock_timeout: float = 5.0
+    ) -> str:
+        """
+        Выполняет инференс SLM для режима AI Lookup с защитой _infer_lock (D-05) и VRAM Guard.
+        """
+        if not selected_text or not selected_text.strip():
+            return "Текст не выделен."
+
+        if not self.is_slm_available():
+            logger.warning("[AI-LOOKUP-UNAVAILABLE] SLM модель не готова или отключена.")
+            return "Ассистент недоступен (модель не загружена)."
+
+        clean_instruction = instruction.strip() if instruction and instruction.strip() else default_action
+
+        if len(selected_text) > self.max_selected_chars:
+            logger.warning(
+                "[AI-LOOKUP-VRAM] Длина выделения (%d) превышает %d. Усечение.",
+                len(selected_text), self.max_selected_chars
+            )
+            selected_text = selected_text[:self.max_selected_chars]
+
+        acquired = self._infer_lock.acquire(blocking=True, timeout=lock_timeout)
+        if not acquired:
+            logger.warning("[AI-LOOKUP-TIMEOUT] Таймаут захвата замка SLM (%.1fc).", lock_timeout)
+            return "Ошибка: модель занята другой задачей (таймаут ожидания)."
+
+        try:
+            max_tok = calculate_lookup_max_tokens(selected_text, clean_instruction, self.lookup_max_tokens)
+            user_content = (
+                f"<context>\n{selected_text}\n</context>\n\n"
+                f"<instruction>\n{clean_instruction}\n</instruction>"
+            )
+            prompt = (
+                f"<|im_start|>system\n{LOOKUP_SYSTEM_PROMPT}<|im_end|>\n"
+                f"<|im_start|>user\n{user_content}<|im_end|>\n"
+                f"<|im_start|>assistant\n"
+            )
+            raw_result = self.backend.generate(
+                prompt=prompt,
+                max_tokens=max_tok,
+                temperature=0.1,
+            )
+            return sanitize_lookup_response(raw_result)
+        except Exception as e:
+            logger.error("[AI-LOOKUP-ERROR] Ошибка инференса SLM: %s", e)
+            return f"Ошибка при анализе текста: {e}"
+        finally:
+            self._infer_lock.release()
+
     def toggle(self) -> bool:
         """Переключение активности модуля."""
         self.enabled = not self.enabled
@@ -818,6 +924,8 @@ def create_post_processor(config: Optional[dict] = None) -> SmartPostProcessor:
     sp_cfg = dict(cfg.get("smart_post_processing", {}))
     if "voice_edit" in cfg:
         sp_cfg["voice_edit"] = cfg["voice_edit"]
+    if "ai_lookup" in cfg:
+        sp_cfg["ai_lookup"] = cfg["ai_lookup"]
     backend_name = sp_cfg.get("backend", "llama_cpp")
     model_path = sp_cfg.get("model_path", None)
     enabled = sp_cfg.get("enabled", True)

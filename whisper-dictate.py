@@ -193,6 +193,7 @@ class DictationMode(str, Enum):
     IDLE = "idle"
     DICTATION = "dictation"
     VOICE_EDIT = "voice_edit"
+    AI_LOOKUP = "ai_lookup"
 
 @dataclass
 class VoiceEditContext:
@@ -205,6 +206,38 @@ class VoiceEditContext:
 
 _current_mode = DictationMode.IDLE
 _active_voice_edit_context: Optional[VoiceEditContext] = None
+
+@dataclass
+class AILookupContext:
+    session_id: int
+    selected_text: str
+    target_hwnd: int
+    cursor_x: int
+    cursor_y: int
+    work_area: tuple[int, int, int, int]
+    created_at: float
+    original_clipboard: Optional[str] = None
+    is_non_text_clipboard: bool = False
+    result_copied: bool = False
+    mode: DictationMode = DictationMode.AI_LOOKUP
+
+_active_ai_lookup_context: Optional[AILookupContext] = None
+_ai_lookup_session_counter: int = 0
+_floating_card = None
+AI_LOOKUP_HOTKEY = "ctrl+alt+t"
+
+def can_activate_mode(target_mode: DictationMode) -> bool:
+    """
+    Централизованный шлюз взаимного исключения режимов диктовки (D-06).
+    Разрешает активацию только если система находится в состоянии IDLE
+    и нет активных процессов записи или транскрипции.
+    """
+    global _current_mode, recording, _is_draining, _is_transcribing
+    if recording or _is_draining or _is_transcribing:
+        return False
+    if _current_mode != DictationMode.IDLE:
+        return False
+    return True
 
 def safe_clipboard_copy(text: str, retries: int = 5, initial_delay: float = 0.02) -> bool:
     """Безопасное копирование в буфер обмена с экспоненциальным backoff (D-02)."""
@@ -240,6 +273,57 @@ def is_text_in_clipboard() -> bool:
         return bool(has_text)
     except Exception:
         return True
+
+class POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+class RECT_W(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long)
+    ]
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_ulong),
+        ("rcMonitor", RECT_W),
+        ("rcWork", RECT_W),
+        ("dwFlags", ctypes.c_ulong)
+    ]
+
+def get_cursor_and_work_area() -> tuple[tuple[int, int], tuple[int, int, int, int]]:
+    """
+    Захватывает физические экранные координаты курсора мыши и границы рабочей области
+    (rcWork) текущего монитора с учетом панели задач и отрицательных координат (D-02).
+    """
+    pt = POINT()
+    if hasattr(user32, "GetCursorPos"):
+        user32.GetCursorPos(ctypes.byref(pt))
+    cursor_pos = (pt.x, pt.y)
+
+    if hasattr(user32, "MonitorFromPoint"):
+        hMonitor = user32.MonitorFromPoint(pt, 2)  # MONITOR_DEFAULTTONEAREST
+        if hMonitor:
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if hasattr(user32, "GetMonitorInfoW") and user32.GetMonitorInfoW(hMonitor, ctypes.byref(mi)):
+                rc = mi.rcWork
+                return cursor_pos, (rc.left, rc.top, rc.right, rc.bottom)
+
+    screen_w = user32.GetSystemMetrics(0) if hasattr(user32, "GetSystemMetrics") else 1920
+    screen_h = user32.GetSystemMetrics(1) if hasattr(user32, "GetSystemMetrics") else 1080
+    return cursor_pos, (0, 0, screen_w, screen_h)
+
+def play_ai_lookup_start_sound():
+    """Двухтональный восходящий перелив готовности к команде AI Lookup (700 Гц -> 1050 Гц)."""
+    try:
+        winsound.Beep(700, 60)
+        time.sleep(0.015)
+        winsound.Beep(1050, 80)
+    except Exception:
+        pass
 
 def play_voice_edit_start_sound():
     """Двухтональный восходящий перелив готовности к команде Voice Edit (650 Гц -> 900 Гц)."""
@@ -459,6 +543,10 @@ def get_today_stats():
                     edit_count += 1
                     total_seconds += 40.0  # Экономия ~40 секунд на каждую умную правку текста
                     continue
+                if "[AI-LOOKUP]" in line:
+                    edit_count += 1
+                    total_seconds += 30.0  # Экономия ~30 секунд на операцию инспекции
+                    continue
                 m = re.match(r'\[.+?\] \((\d+\.?\d*)s\) .+', line)
                 if m:
                     dict_count += 1
@@ -494,6 +582,19 @@ def get_recent_logs(max_entries=20):
                     "duration": 0,
                     "prompt": m_ve.group(3).strip(),
                     "text": m_ve.group(5).strip(),
+                })
+                continue
+
+            # Парсинг AI Lookup: [2026-11-04 18:00:00] [AI-LOOKUP] 'исходный' + 'инструкция' -> 'результат'
+            m_ai = re.match(r'\[(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})\].*?\[AI-LOOKUP\]\s*\'(.*?)\'\s*\+\s*\'(.*?)\'\s*->\s*\'(.*)\'', line)
+            if m_ai:
+                entries.append({
+                    "type": "lookup",
+                    "date": m_ai.group(1),
+                    "time": m_ai.group(2),
+                    "duration": 0,
+                    "prompt": m_ai.group(3).strip(),
+                    "text": m_ai.group(5).strip(),
                 })
                 continue
 
@@ -718,6 +819,19 @@ def load_config() -> dict:
             "low_beep_duration_ms": 200,
             "error_beep_frequency_hz": 250,
             "error_beep_duration_ms": 300
+        },
+        "ai_lookup": {
+            "enabled": True,
+            "hotkey": "ctrl+alt+t",
+            "overlay_color": "#00d2ff",
+            "max_tokens": 1024,
+            "timeout_sec": 10.0,
+            "lock_timeout_sec": 5.0,
+            "card_width": 460,
+            "loader_height": 96,
+            "card_max_height": 420,
+            "auto_dismiss_sec": 45,
+            "default_action": "Переведи на русский язык"
         }
     }
     if not os.path.exists(CONFIG_PATH):
@@ -1547,6 +1661,7 @@ def stop_recording_and_transcribe():
         _live_dictation_active.clear()
         _current_mode = DictationMode.IDLE
         _active_voice_edit_context = None
+        _active_ai_lookup_context = None
         update_tray_status_ready()
         return
 
@@ -1624,6 +1739,54 @@ def stop_recording_and_transcribe():
         append_to_history(f"[PERF-{eng_tag}] {duration:.1f}s Audio в†’ {t_transcribe:.1f}s Transkription ({ratio:.1f}x Echtzeit)")
 
         if text:
+            if _current_mode == DictationMode.AI_LOOKUP and _active_ai_lookup_context:
+                lookup_ctx = _active_ai_lookup_context
+                instruction = text if text else ""
+                cfg = load_config()
+                ai_cfg = cfg.get("ai_lookup", {})
+                default_action = ai_cfg.get("default_action", "Переведи на русский язык")
+
+                if overlay and overlay.root:
+                    def _show_card_loader():
+                        global _floating_card
+                        if _floating_card is None:
+                            from floating_card import FloatingCardWindow
+                            _floating_card = FloatingCardWindow(overlay.root, ai_cfg)
+                        _floating_card.show_loading(
+                            session_id=lookup_ctx.session_id,
+                            cursor_x=lookup_ctx.cursor_x,
+                            cursor_y=lookup_ctx.cursor_y,
+                            work_area=lookup_ctx.work_area,
+                            context=lookup_ctx
+                        )
+                    overlay.root.after(0, _show_card_loader)
+
+                def _run_lookup_inference(ctx, inst):
+                    global _floating_card
+                    if post_processor:
+                        res = post_processor.lookup(
+                            selected_text=ctx.selected_text,
+                            instruction=inst,
+                            default_action=default_action,
+                            lock_timeout=float(ai_cfg.get("lock_timeout_sec", 5.0))
+                        )
+                    else:
+                        res = "Ошибка: SmartPostProcessor не инициализирован."
+
+                    def _display():
+                        if _floating_card and _floating_card.is_alive() and _floating_card.current_session_id == ctx.session_id:
+                            _floating_card.show_content(ctx.session_id, "AI LOOKUP", res)
+
+                    if overlay and overlay.root:
+                        overlay.root.after(0, _display)
+
+                    append_to_history(f"[AI-LOOKUP] '{ctx.selected_text}' + '{inst}' -> '{res}'")
+
+                threading.Thread(target=_run_lookup_inference, args=(lookup_ctx, instruction), daemon=True).start()
+                _active_ai_lookup_context = None
+                _current_mode = DictationMode.IDLE
+                return
+
             if _current_mode == DictationMode.VOICE_EDIT and _active_voice_edit_context:
                 cfg = load_config()
                 if post_processor:
@@ -1684,6 +1847,52 @@ def handle_dictation_hotkey():
 def handle_voice_edit_hotkey():
     threading.Thread(target=_toggle_voice_edit_worker, daemon=True).start()
 
+def handle_ai_lookup_hotkey():
+    threading.Thread(target=_toggle_ai_lookup_worker, daemon=True).start()
+
+def _toggle_ai_lookup_worker():
+    global _current_mode, _active_ai_lookup_context, _ai_lookup_session_counter
+    if not recording:
+        if not can_activate_mode(DictationMode.AI_LOOKUP):
+            try:
+                winsound.Beep(200, 150)
+            except Exception:
+                pass
+            return
+        cfg = load_config()
+        cursor_pos, work_area = get_cursor_and_work_area()
+        ctx = capture_selected_text(cfg)
+        if not ctx:
+            return
+        _ai_lookup_session_counter += 1
+        lookup_ctx = AILookupContext(
+            session_id=_ai_lookup_session_counter,
+            selected_text=ctx.selected_text,
+            target_hwnd=ctx.target_hwnd,
+            cursor_x=cursor_pos[0],
+            cursor_y=cursor_pos[1],
+            work_area=work_area,
+            created_at=time.time(),
+            original_clipboard=ctx.original_clipboard,
+            is_non_text_clipboard=ctx.is_non_text_clipboard,
+            result_copied=False,
+            mode=DictationMode.AI_LOOKUP
+        )
+        _active_ai_lookup_context = lookup_ctx
+        _current_mode = DictationMode.AI_LOOKUP
+        if overlay:
+            overlay.set_theme_color(cfg.get("ai_lookup", {}).get("overlay_color", "#00d2ff"))
+        play_ai_lookup_start_sound()
+        start_recording(play_sound=False)
+    else:
+        if _current_mode == DictationMode.AI_LOOKUP:
+            stop_recording_and_transcribe()
+        else:
+            try:
+                winsound.Beep(200, 150)
+            except Exception:
+                pass
+
 def _toggle_dictation_worker():
     global _current_mode
     if not recording:
@@ -1720,6 +1929,8 @@ def hotkey_loop():
 
     keyboard.add_hotkey(HOTKEY, handle_dictation_hotkey)
     keyboard.add_hotkey(ve_hotkey, handle_voice_edit_hotkey)
+    ai_hotkey = cfg.get("ai_lookup", {}).get("hotkey", AI_LOOKUP_HOTKEY)
+    keyboard.add_hotkey(ai_hotkey, handle_ai_lookup_hotkey)
 
     while True:
         time.sleep(1.0)
