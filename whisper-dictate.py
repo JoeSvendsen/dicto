@@ -804,17 +804,24 @@ class RecordingOverlay:
     def start(self):
         """Р—Р°РїСѓСЃРє РѕРІРµСЂР»РµСЏ РІ РѕС‚РґРµР»СЊРЅРѕРј РїРѕС‚РѕРєРµ."""
         thread = threading.Thread(target=self._run, daemon=True)
+        thread.start()
+
 
     def set_theme_color(self, color_hex: str):
         """Динамическое переключение акцентного цвета эквалайзера (#00ff66 / #8b5cf6)."""
         self._theme_color = color_hex
-        if self.canvas and self.bars:
-            for line_id, _, _ in self.bars:
-                try:
-                    self.canvas.itemconfig(line_id, fill=color_hex)
-                except Exception:
-                    pass
-        thread.start()
+        if hasattr(self, "root") and self.root and self.canvas and self.bars:
+            def _apply():
+                for line_id, _, _ in self.bars:
+                    try:
+                        self.canvas.itemconfig(line_id, fill=color_hex)
+                    except Exception:
+                        pass
+            try:
+                self.root.after(0, _apply)
+            except Exception:
+                pass
+
 
     def _run(self):
         import tkinter as tk
@@ -882,7 +889,7 @@ class RecordingOverlay:
             # РќР°С‡Р°Р»СЊРЅС‹Рµ Р»РёРЅРёРё РјРёРЅРёРјР°Р»СЊРЅРѕР№ РІС‹СЃРѕС‚С‹
             line_id = self.canvas.create_line(
                 bx, 24 - 3, bx, 24 + 3,
-                width=4, capstyle="round", fill="#00ff66"
+                width=4, capstyle="round", fill=getattr(self, "_theme_color", "#00ff66")
             )
             self.bars.append((line_id, bx, factor))
 
