@@ -105,6 +105,16 @@ def apply_liquid_glass_style(window: tk.Toplevel):
             root_hwnd, DWMWA_BORDER_COLOR,
             ctypes.byref(border_col), ctypes.sizeof(border_col)
         )
+
+        # 5. Принудительное закрепление поверх всех окон (HWND_TOPMOST)
+        HWND_TOPMOST = -1
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+        ctypes.windll.user32.SetWindowPos(
+            root_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+        )
     except Exception:
         pass
 
@@ -149,6 +159,38 @@ class FloatingCardWindow:
         self.auto_dismiss_sec = self.config.get("auto_dismiss_sec", 0)
 
         self._btn_copy = None
+        self._drag_offset_x: int = 0
+        self._drag_offset_y: int = 0
+
+    def _enable_drag(self, *widgets):
+        """Включение перетаскивания окна (Drag & Drop) за указанные виджеты."""
+        for w in widgets:
+            if not w:
+                continue
+            try:
+                w.bind("<Button-1>", self._on_drag_start, add="+")
+                w.bind("<B1-Motion>", self._on_drag_motion, add="+")
+            except Exception:
+                pass
+
+    def _on_drag_start(self, event):
+        if not self.window:
+            return
+        try:
+            self._drag_offset_x = event.x_root - self.window.winfo_x()
+            self._drag_offset_y = event.y_root - self.window.winfo_y()
+        except Exception:
+            pass
+
+    def _on_drag_motion(self, event):
+        if not self.window or not self.is_alive():
+            return
+        try:
+            new_x = event.x_root - getattr(self, "_drag_offset_x", 0)
+            new_y = event.y_root - getattr(self, "_drag_offset_y", 0)
+            self.window.geometry(f"+{new_x}+{new_y}")
+        except Exception:
+            pass
 
     def is_alive(self) -> bool:
         """Возвращает True только если окно физически существует в Tk и не уничтожено (D-01)."""
@@ -198,9 +240,12 @@ class FloatingCardWindow:
             fg=self.ACCENT_CYAN,
             font=(self.FONT_FAMILY_TITLE, 8, "bold"),
             padx=8,
-            pady=3
+            pady=3,
+            cursor="size_all"
         )
         badge.pack(side=tk.LEFT)
+        header.config(cursor="size_all")
+        self._enable_drag(header, badge, main_frame)
 
         btn_close = tk.Label(
             header,
@@ -263,9 +308,13 @@ class FloatingCardWindow:
             fg=self.ACCENT_CYAN,
             font=(self.FONT_FAMILY_TITLE, 8, "bold"),
             padx=8,
-            pady=3
+            pady=3,
+            cursor="size_all"
         )
         badge.pack(side=tk.LEFT)
+        header.config(cursor="size_all")
+        self._enable_drag(header, badge, main_frame)
+        self.window.attributes("-topmost", True)
 
         controls = tk.Frame(header, bg=self.BG_MAIN)
         controls.pack(side=tk.RIGHT)

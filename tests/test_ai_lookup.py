@@ -274,6 +274,23 @@ class TestFloatingCardWindowLifecycle(unittest.TestCase):
             self.card.dismiss(restore_clipboard=True)
             mock_copy.assert_not_called()
 
+    def test_drag_and_drop_repositions_window(self):
+        """Drag & Drop: _on_drag_start вычисляет смещение, _on_drag_motion обновляет geometry."""
+        mock_win = MagicMock()
+        mock_win.winfo_exists.return_value = True
+        mock_win.winfo_x.return_value = 100
+        mock_win.winfo_y.return_value = 200
+        self.card.window = mock_win
+
+        start_event = MagicMock(x_root=150, y_root=260)
+        self.card._on_drag_start(start_event)
+        self.assertEqual(self.card._drag_offset_x, 50)
+        self.assertEqual(self.card._drag_offset_y, 60)
+
+        move_event = MagicMock(x_root=300, y_root=400)
+        self.card._on_drag_motion(move_event)
+        mock_win.geometry.assert_called_with("+250+340")
+
 
 class TestAILookupCoordinator(unittest.TestCase):
     """Тестирование системной координации в whisper-dictate.py (D-02, D-06, Dashboard)."""
