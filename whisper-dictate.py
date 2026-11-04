@@ -398,61 +398,85 @@ def create_icon_loading():
 
 
 def get_today_stats():
-    """Heutige Diktate zaehlen und Audio-Dauer summieren aus whisper-history.log."""
+    """Сбор статистики за сегодня: диктовки, голосовые правки и сэкономленное время."""
     try:
         from datetime import datetime
         today = datetime.now().strftime("%Y-%m-%d")
         log_path = os.path.join(os.path.dirname(__file__), "whisper-history.log")
         if not os.path.exists(log_path):
-            return 0, 0.0
-        count = 0
+            return 0, 0, 0.0
+        dict_count = 0
+        edit_count = 0
         total_seconds = 0.0
-        with open(log_path, "r", encoding="utf-8") as f:
+        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
-                # Nur echte Diktate: [2026-02-23 15:47:45] (14.8s) Text...
                 if not line.startswith(f"[{today}"):
+                    continue
+                if "[VOICE-EDIT]" in line:
+                    edit_count += 1
+                    total_seconds += 40.0  # Экономия ~40 секунд на каждую умную правку текста
                     continue
                 m = re.match(r'\[.+?\] \((\d+\.?\d*)s\) .+', line)
                 if m:
-                    count += 1
+                    dict_count += 1
                     total_seconds += float(m.group(1))
-        return count, total_seconds
+        return dict_count, edit_count, total_seconds
     except Exception:
-        return 0, 0.0
+        return 0, 0, 0.0
 
 
 def get_recent_logs(max_entries=20):
-    """Letzte Diktate aus whisper-history.log fuer Dashboard-Anzeige.
+    """Последние записи из whisper-history.log для Dashboard-интерфейса.
 
-    Filtert DEBUG/PERF/STARTUP-Zeilen heraus, parst nur echte Diktate.
-    Liest nur die letzten 500 Zeilen fuer Performance bei grossen Logdateien.
+    Парсит как обычные диктовки, так и правки [VOICE-EDIT].
     """
     log_path = os.path.join(os.path.dirname(__file__), "whisper-history.log")
     if not os.path.exists(log_path):
         return []
     entries = []
     try:
-        with open(log_path, "r", encoding="utf-8") as f:
+        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()
         for line in lines[-500:]:
-            if any(tag in line for tag in ("[DEBUG]", "[PERF]", "[STARTUP]", "[FEHLER]", "OVERFLOW")):
+            if any(tag in line for tag in ("[DEBUG]", "[PERF]", "[STARTUP]", "[FEHLER]", "OVERFLOW", "[POST-PROC")):
                 continue
-            # Neues Format mit Dauer: [2026-02-23 14:32:05] (12.3s) Text...
+
+            # Парсинг Voice Edit: [2026-11-04 18:00:00] [VOICE-EDIT] 'исходный' + 'инструкция' -> 'результат'
+            m_ve = re.match(r'\[(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})\].*?\[VOICE-EDIT\]\s*\'(.*?)\'\s*\+\s*\'(.*?)\'\s*->\s*\'(.*)\'', line)
+            if m_ve:
+                entries.append({
+                    "type": "edit",
+                    "date": m_ve.group(1),
+                    "time": m_ve.group(2),
+                    "duration": 0,
+                    "prompt": m_ve.group(3).strip(),
+                    "text": m_ve.group(5).strip(),
+                })
+                continue
+
+            # Аудиозапись с длительностью: [2026-02-23 14:32:05] (12.3s) Text...
             m = re.match(r'\[(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})\] \((\d+\.?\d*)s\) (.+)', line)
             if m:
                 entries.append({
-                    "date": m.group(1), "time": m.group(2),
-                    "duration": float(m.group(3)), "text": m.group(4).strip()
+                    "type": "dictation",
+                    "date": m.group(1),
+                    "time": m.group(2),
+                    "duration": float(m.group(3)),
+                    "text": m.group(4).strip()
                 })
                 continue
-            # Altes Format ohne Dauer: [2026-02-17 23:47:02] Text...
-            m = re.match(r'\[(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})\] (.+)', line)
-            if m:
-                text = m.group(3).strip()
+
+            # Аудиозапись без длительности
+            m_old = re.match(r'\[(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})\] (.+)', line)
+            if m_old:
+                text = m_old.group(3).strip()
                 if not text.startswith("["):
                     entries.append({
-                        "date": m.group(1), "time": m.group(2),
-                        "duration": 0, "text": text
+                        "type": "dictation",
+                        "date": m_old.group(1),
+                        "time": m_old.group(2),
+                        "duration": 0,
+                        "text": text
                     })
     except Exception:
         pass
@@ -463,12 +487,13 @@ def update_tray(status_text, icon_img):
     """Tray-Icon und Tooltip aktualisieren."""
     if tray_icon:
         tray_icon.icon = icon_img
-        count, total_sec = get_today_stats()
+        dict_count, edit_count, total_sec = get_today_stats()
+        total_actions = dict_count + edit_count
         stats = ""
-        if count > 0:
+        if total_actions > 0:
             minutes = total_sec / 60
-            stats = f" | Heute: {count}x, {minutes:.1f} Min"
-        tray_icon.title = f"Whisper Diktiertool - {status_text}{stats}"
+            stats = f" | Сегодня: {total_actions}x, {minutes:.1f} мин"
+        tray_icon.title = f"WhisperType AI - {status_text}{stats}"
 
 
 def play_start_sound():
@@ -991,73 +1016,84 @@ class RecordingOverlay:
         self._dashboard_visible = False
 
     def _create_dashboard(self):
-        """Premium Dashboard Popup mit Stats, Verlauf und Controls."""
+        """Премиальный Dashboard WhisperType AI с метриками, историей и статусом движков."""
         import tkinter as tk
 
         if self._dashboard_win:
             self._destroy_dashboard()
             return
 
-        # в”Ђв”Ђ Design Tokens в”Ђв”Ђ
-        BG = "#0c0c18"
-        CARD = "#13132a"
-        CARD_BORDER = "#222244"
-        BORDER = "#282850"
+        # -- Design Tokens --
+        BG = "#0b0c16"
+        CARD = "#121324"
+        CARD_BORDER = "#1f2238"
+        BORDER = "#252846"
         ACCENT = "#ef4444"
-        GREEN = "#22c55e"
+        GREEN = "#10b981"
         AMBER = "#f59e0b"
-        TEXT = "#eaeaf2"
-        TEXT2 = "#9494b0"
-        TEXT3 = "#5c5c78"
-        DIVIDER = "#1c1c38"
-        BTN = "#181834"
-        BTN_HOVER = "#262650"
-        CALM_ON_BG = "#14301a"
-        CALM_ON_HOVER = "#1e4826"
-        LOG_ROW_HOVER = "#12122a"
-        WIDTH = 370
+        PURPLE = "#8b5cf6"
+        PURPLE_BG = "#261b40"
+        TEXT = "#f3f4f6"
+        TEXT2 = "#9ca3af"
+        TEXT3 = "#6b7280"
+        DIVIDER = "#181a2e"
+        BTN = "#15172b"
+        BTN_HOVER = "#242746"
+        CALM_ON_BG = "#10281b"
+        CALM_ON_HOVER = "#183e29"
+        LOG_ROW_HOVER = "#131428"
+        COPIED_BG = "#133824"
+        WIDTH = 380
 
         win = tk.Toplevel(self.root)
         win.overrideredirect(True)
         win.attributes("-topmost", True)
         win.configure(bg=BORDER)
 
-        # Aeusserer Rahmen (1px Border)
+        # Внешний контейнер (1px Border)
         inner = tk.Frame(win, bg=BG)
         inner.pack(fill="both", expand=True, padx=1, pady=1)
 
-        # Rote Akzentlinie oben
-        tk.Frame(inner, bg=ACCENT, height=2).pack(fill="x")
+        # Верхняя акцентная полоска
+        accent_stripe = tk.Frame(inner, bg=ACCENT, height=2)
+        accent_stripe.pack(fill="x")
 
-        # Hauptbereich
+        # Главная область
         main = tk.Frame(inner, bg=BG)
-        main.pack(fill="both", expand=True, padx=24, pady=(20, 20))
+        main.pack(fill="both", expand=True, padx=20, pady=(16, 18))
 
-        # Mindestbreite erzwingen
-        spacer = tk.Frame(main, bg=BG, height=0, width=WIDTH - 50)
+        # Минимальная ширина
+        spacer = tk.Frame(main, bg=BG, height=0, width=WIDTH - 40)
         spacer.pack(fill="x")
         spacer.pack_propagate(False)
 
-        # в”Ђв”Ђ Header в”Ђв”Ђ
+        # -- Header --
         hdr = tk.Frame(main, bg=BG)
         hdr.pack(fill="x", pady=(0, 4))
 
-        tk.Label(hdr, text="Whisper Diktiertool",
-                 font=("Segoe UI Semibold", 14), fg=TEXT, bg=BG).pack(side="left")
+        title_box = tk.Frame(hdr, bg=BG)
+        title_box.pack(side="left")
 
-        close_btn = tk.Label(hdr, text="\u2715", font=("Segoe UI", 12),
-                             fg=TEXT3, bg=BG, cursor="hand2", padx=4)
+        tk.Label(title_box, text="WhisperType",
+                 font=("Segoe UI", 13, "bold"), fg=TEXT, bg=BG).pack(side="left")
+
+        badge_ai = tk.Label(title_box, text="AI v2.0", font=("Segoe UI", 7, "bold"),
+                            fg="#c084fc", bg=PURPLE_BG, padx=5, pady=1)
+        badge_ai.pack(side="left", padx=(7, 0))
+
+        close_btn = tk.Label(hdr, text="\u2715", font=("Segoe UI", 11),
+                             fg=TEXT3, bg=BG, cursor="hand2", padx=6, pady=2)
         close_btn.pack(side="right")
         close_btn.bind("<Button-1>", lambda e: self._destroy_dashboard())
         close_btn.bind("<Enter>", lambda e: close_btn.configure(fg=ACCENT))
         close_btn.bind("<Leave>", lambda e: close_btn.configure(fg=TEXT3))
 
-        # в”Ђв”Ђ Status-Zeile в”Ђв”Ђ
+        # -- Status Row --
         status_f = tk.Frame(main, bg=BG)
-        status_f.pack(fill="x", pady=(2, 16))
+        status_f.pack(fill="x", pady=(2, 14))
 
         dot_cv = tk.Canvas(status_f, width=10, height=10, bg=BG, highlightthickness=0)
-        dot_cv.pack(side="left", padx=(0, 8), pady=3)
+        dot_cv.pack(side="left", padx=(0, 7), pady=3)
 
         if recording:
             dot_color, status_text = ACCENT, "Recording..."
@@ -1068,30 +1104,31 @@ class RecordingOverlay:
 
         dot_cv.create_oval(1, 1, 9, 9, fill=dot_color, outline=dot_color)
 
-        tk.Label(status_f, text=status_text, font=("Segoe UI", 10),
+        tk.Label(status_f, text=status_text, font=("Segoe UI", 9, "bold"),
                  fg=TEXT2, bg=BG).pack(side="left")
 
+        # Хоткеи справа
         hk_frame = tk.Frame(status_f, bg=BG)
         hk_frame.pack(side="right")
-        tk.Label(hk_frame, text="D: ", font=("Segoe UI", 8), fg=TEXT3, bg=BG).pack(side="left")
-        tk.Label(hk_frame, text="Ctrl+Alt+D", font=("Consolas", 8, "bold"), fg=TEXT2, bg=BG).pack(side="left")
-        tk.Label(hk_frame, text="  F: ", font=("Segoe UI", 8), fg=TEXT3, bg=BG).pack(side="left")
-        tk.Label(hk_frame, text="Ctrl+Alt+F", font=("Consolas", 8, "bold"), fg="#a78bfa", bg=BG).pack(side="left")
 
+        tk.Label(hk_frame, text="D:", font=("Segoe UI", 8, "bold"), fg=TEXT3, bg=BG).pack(side="left")
+        tk.Label(hk_frame, text="Ctrl+Alt+D", font=("Consolas", 8), fg=TEXT2, bg="#15172b", padx=3, pady=1).pack(side="left", padx=(2, 6))
 
+        tk.Label(hk_frame, text="F:", font=("Segoe UI", 8, "bold"), fg="#a78bfa", bg=BG).pack(side="left")
+        tk.Label(hk_frame, text="Ctrl+Alt+F", font=("Consolas", 8, "bold"), fg="#c084fc", bg=PURPLE_BG, padx=3, pady=1).pack(side="left", padx=(2, 0))
 
-        # в”Ђв”Ђ Trennlinie в”Ђв”Ђ
-        tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(0, 16))
+        # -- Разделитель --
+        tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(0, 12))
 
-        # в”Ђв”Ђ Statistik-Karten в”Ђв”Ђ
-        count, total_sec = get_today_stats()
+        # -- Метрики TODAY (3 карточки) --
+        dict_count, edit_count, total_sec = get_today_stats()
         minutes = total_sec / 60
 
-        tk.Label(main, text="TODAY", font=("Segoe UI Semibold", 9),
-                 fg=TEXT3, bg=BG).pack(anchor="w", pady=(0, 10))
+        tk.Label(main, text="TODAY", font=("Segoe UI", 8, "bold"),
+                 fg=TEXT3, bg=BG).pack(anchor="w", pady=(0, 8))
 
         cards_row = tk.Frame(main, bg=BG)
-        cards_row.pack(fill="x", pady=(0, 16))
+        cards_row.pack(fill="x", pady=(0, 14))
 
         def make_stat_card(parent, value, label, accent_color, pad_kw):
             wrapper = tk.Frame(parent, bg=CARD_BORDER)
@@ -1100,85 +1137,84 @@ class RecordingOverlay:
             card_inner = tk.Frame(wrapper, bg=CARD)
             card_inner.pack(fill="both", expand=True, padx=1, pady=1)
 
-            # Farbiger Akzent-Balken links
             accent_bar = tk.Frame(card_inner, bg=accent_color, width=3)
             accent_bar.pack(side="left", fill="y")
             accent_bar.pack_propagate(False)
 
-            content = tk.Frame(card_inner, bg=CARD, padx=14, pady=10)
+            content = tk.Frame(card_inner, bg=CARD, padx=8, pady=8)
             content.pack(side="left", fill="both", expand=True)
 
-            tk.Label(content, text=str(value), font=("Segoe UI", 26, "bold"),
+            tk.Label(content, text=str(value), font=("Segoe UI", 18, "bold"),
                      fg=TEXT, bg=CARD).pack(anchor="w")
-            tk.Label(content, text=label, font=("Segoe UI", 9),
-                     fg=TEXT2, bg=CARD).pack(anchor="w", pady=(2, 0))
+            tk.Label(content, text=label, font=("Segoe UI", 7),
+                     fg=TEXT2, bg=CARD).pack(anchor="w", pady=(1, 0))
 
-        make_stat_card(cards_row, count, "Dictations", GREEN, {"padx": (0, 5)})
-        make_stat_card(cards_row, f"{minutes:.1f}", "Min Saved", AMBER, {"padx": (5, 0)})
+        make_stat_card(cards_row, dict_count, "Dictations", GREEN, {"padx": (0, 3)})
+        make_stat_card(cards_row, edit_count, "Voice Edits", PURPLE, {"padx": (3, 3)})
+        make_stat_card(cards_row, f"{minutes:.1f}", "Min Saved", AMBER, {"padx": (3, 0)})
 
-        # в”Ђв”Ђ Trennlinie в”Ђв”Ђ
-        tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(0, 16))
+        # -- Разделитель --
+        tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(0, 12))
 
-        # в”Ђв”Ђ Verlauf в”Ђв”Ђ
+        # -- История --
         logs = get_recent_logs(8)
 
         history_hdr = tk.Frame(main, bg=BG)
-        history_hdr.pack(fill="x", pady=(0, 10))
+        history_hdr.pack(fill="x", pady=(0, 8))
 
-        tk.Label(history_hdr, text="HISTORY", font=("Segoe UI Semibold", 9),
+        tk.Label(history_hdr, text="HISTORY", font=("Segoe UI", 8, "bold"),
                  fg=TEXT3, bg=BG).pack(side="left")
 
-        tk.Label(history_hdr, text="click to copy", font=("Segoe UI", 8),
+        tk.Label(history_hdr, text="click to copy", font=("Segoe UI", 7),
                  fg=TEXT3, bg=BG).pack(side="right")
-
 
         if logs:
             from datetime import datetime
             today_str = datetime.now().strftime("%Y-%m-%d")
 
-            COPIED_BG = "#1a2a1a"  # Kurzer gruener Flash nach Kopieren
-
             for entry in reversed(logs):
                 row = tk.Frame(main, bg=BG, cursor="hand2")
                 row.pack(fill="x", pady=1)
 
-                # Datums-Prefix fuer aeltere Eintraege
-                if entry["date"] == today_str:
-                    time_display = entry["time"][:5]
-                    time_width = 5
-                else:
-                    time_display = entry["date"][5:] + " " + entry["time"][:5]
-                    time_width = 11
+                is_today = entry.get("date") == today_str
+                time_display = entry["time"][:5] if is_today else entry.get("date", "")[5:] + " " + entry["time"][:5]
+                time_width = 5 if is_today else 10
 
-                tk.Label(row, text=time_display, font=("Consolas", 9),
+                tk.Label(row, text=time_display, font=("Consolas", 8),
                          fg=TEXT3, bg=BG, width=time_width, anchor="w").pack(side="left")
 
-                if entry["duration"] > 0:
-                    dur = f"{entry['duration']:.0f}s"
-                    tk.Label(row, text=dur, font=("Consolas", 9),
-                             fg=ACCENT, bg=BG, width=4, anchor="e").pack(side="left", padx=(6, 8))
+                is_edit = entry.get("type") == "edit"
+                if is_edit:
+                    tk.Label(row, text="\u2726 Edit", font=("Segoe UI", 7, "bold"),
+                             fg="#c084fc", bg=PURPLE_BG, padx=4, pady=0).pack(side="left", padx=(4, 6))
+                    prompt_txt = entry.get("prompt", "")
+                    res_txt = entry.get("text", "")
+                    preview = f"\u00ab{prompt_txt}\u00bb \u2192 {res_txt}"
                 else:
-                    tk.Frame(row, bg=BG, width=52).pack(side="left")
+                    dur = f"{entry.get('duration', 0):.0f}s" if entry.get("duration", 0) > 0 else ""
+                    if dur:
+                        tk.Label(row, text=dur, font=("Consolas", 8),
+                                 fg="#f97316", bg=BG, width=3, anchor="e").pack(side="left", padx=(3, 6))
+                    else:
+                        tk.Frame(row, bg=BG, width=28).pack(side="left")
+                    preview = entry.get("text", "")
 
-                # Text-Vorschau (gekuerzt)
-                preview = entry["text"]
-                max_chars = 30 if entry["date"] != today_str else 36
+                max_chars = 34 if is_today else 28
                 if len(preview) > max_chars:
                     preview = preview[:max_chars] + "\u2026"
-                tk.Label(row, text=preview, font=("Segoe UI", 9),
+
+                tk.Label(row, text=preview, font=("Segoe UI", 8),
                          fg=TEXT2, bg=BG, anchor="w").pack(side="left", fill="x")
 
-                # Klick kopiert den vollen Text in die Zwischenablage
-                full_text = entry["text"]
+                full_text = entry.get("text", "")
                 all_widgets = [row] + list(row.winfo_children())
 
                 def copy_text(e, txt=full_text, ws=all_widgets):
                     pyperclip.copy(txt)
-                    # Gruener Flash als Bestaetigung
                     for w in ws:
                         w.configure(bg=COPIED_BG)
                     row_ref = ws[0]
-                    row_ref.after(400, lambda: [
+                    row_ref.after(350, lambda: [
                         w.configure(bg=BG) for w in ws if w.winfo_exists()])
 
                 for w in all_widgets:
@@ -1188,60 +1224,66 @@ class RecordingOverlay:
                     w.bind("<Leave>", lambda e, ws=all_widgets: [
                         x.configure(bg=BG) for x in ws])
         else:
-            tk.Label(main, text="No dictations yet",
-                     font=("Segoe UI", 9), fg=TEXT3, bg=BG).pack(anchor="w", pady=(0, 4))
+            tk.Label(main, text="No recordings yet",
+                     font=("Segoe UI", 8), fg=TEXT3, bg=BG).pack(anchor="w", pady=(0, 4))
 
-        # в”Ђв”Ђ Trennlinie в”Ђв”Ђ
-        tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(14, 12))
+        # -- Разделитель --
+        tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(12, 10))
 
-        # в”Ђв”Ђ Р”РІРёР¶РѕРє ASR в”Ђв”Ђ
+        # -- Блок ENGINES (STT & SLM) --
         eng_header = tk.Frame(main, bg=BG)
         eng_header.pack(fill="x", pady=(0, 6))
 
-        tk.Label(eng_header, text="ENGINES (STT & SLM)", font=("Segoe UI Semibold", 9),
+        tk.Label(eng_header, text="ENGINES (STT & SLM)", font=("Segoe UI", 8, "bold"),
                  fg=TEXT3, bg=BG).pack(side="left")
 
         eng_btns = tk.Frame(main, bg=BG)
-        eng_btns.pack(fill="x", pady=(0, 14))
+        eng_btns.pack(fill="x", pady=(0, 12))
 
-        btn_asr = tk.Label(eng_btns, text="● Whisper Turbo", font=("Segoe UI Semibold", 8),
-                           fg="#22c55e", bg="#14301a", padx=6, pady=6)
-        btn_asr.pack(side="left", expand=True, fill="x", padx=(0, 4))
+        btn_asr = tk.Label(eng_btns, text="● Whisper Turbo", font=("Segoe UI", 8, "bold"),
+                           fg="#22c55e", bg="#10281b", padx=6, pady=5)
+        btn_asr.pack(side="left", expand=True, fill="x", padx=(0, 3))
 
-        slm_model_name = "Qwen 2.5"
+        slm_model_name = "Qwen 2.5-1.5B"
         if post_processor and hasattr(post_processor, "active_model"):
             slm_model_name = "Qwen 2.5-1.5B" if "1.5b" in getattr(post_processor, "active_model", "") else "Qwen 2.5-0.5B"
 
-        btn_slm = tk.Label(eng_btns, text=f"● {slm_model_name} (Voice Edit)", font=("Segoe UI Semibold", 8),
-                           fg="#a78bfa", bg="#261b40", padx=6, pady=6)
-        btn_slm.pack(side="left", expand=True, fill="x", padx=(4, 0))
+        btn_slm = tk.Label(eng_btns, text=f"● {slm_model_name} (Voice Edit)", font=("Segoe UI", 8, "bold"),
+                           fg="#c084fc", bg=PURPLE_BG, padx=6, pady=5)
+        btn_slm.pack(side="left", expand=True, fill="x", padx=(3, 0))
 
-
-
-
-        # в”Ђв”Ђ Aktions-Buttons в”Ђв”Ђ
+        # -- Action Buttons --
         btns = tk.Frame(main, bg=BG)
         btns.pack(fill="x")
 
         def make_action_btn(parent, text, command, bg_c=BTN, hover_c=BTN_HOVER, fg_c=TEXT):
-            btn = tk.Label(parent, text=text, font=("Segoe UI Semibold", 9),
-                           fg=fg_c, bg=bg_c, padx=12, pady=7, cursor="hand2")
-            btn.pack(side="left", padx=(0, 6))
+            btn = tk.Label(parent, text=text, font=("Segoe UI Semibold", 8),
+                           fg=fg_c, bg=bg_c, padx=9, pady=6, cursor="hand2")
+            btn.pack(side="left", expand=True, fill="x", padx=2)
             btn.bind("<Button-1>", lambda e: command())
             btn.bind("<Enter>", lambda e: btn.configure(bg=hover_c))
             btn.bind("<Leave>", lambda e: btn.configure(bg=bg_c))
             return btn
 
+        def open_logs():
+            try:
+                log_path = os.path.join(os.path.dirname(__file__), "whisper-history.log")
+                if os.path.exists(log_path):
+                    os.startfile(log_path)
+            except Exception:
+                pass
+
         if calm_mode:
-            make_action_btn(btns, "\u2713 Calm Mode", self._dash_toggle_calm,
+            make_action_btn(btns, "\u2713 Calm", self._dash_toggle_calm,
                             CALM_ON_BG, CALM_ON_HOVER)
         else:
             make_action_btn(btns, "Calm Mode", self._dash_toggle_calm)
 
+        make_action_btn(btns, "Logs", open_logs)
         make_action_btn(btns, "\u21bb Restart", self._dash_restart)
         make_action_btn(btns, "\u23fb Quit", self._dash_quit)
 
-        # в”Ђв”Ђ Positionierung & Animation в”Ђв”Ђ
+        # -- Позиционирование и анимация --
         win.update_idletasks()
         win_w = max(WIDTH, win.winfo_reqwidth())
         win_h = win.winfo_reqheight()
@@ -1425,7 +1467,7 @@ def start_recording():
 
 def stop_recording_and_transcribe():
     """Aufnahme stoppen, transkribieren, Text einfuegen."""
-    global recording, stream, audio_level, _is_draining, _is_transcribing
+    global recording, stream, audio_level, _is_draining, _is_transcribing, _current_mode, _active_voice_edit_context
     with _recording_lock:
         if not recording or _is_draining or _is_transcribing:
             return
