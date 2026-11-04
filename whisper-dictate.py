@@ -890,8 +890,9 @@ def build_tray_menu():
     return pystray.Menu(
         pystray.MenuItem("Панель управления (Dashboard)", on_activate, default=True),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Диктовка: Ctrl+Alt+D", lambda icon, item: None, enabled=False),
-        pystray.MenuItem("Правка текста: Ctrl+Alt+F", lambda icon, item: None, enabled=False),
+        pystray.MenuItem("Диктовка: Ctrl+Alt+D (Зеленый)", lambda icon, item: None, enabled=False),
+        pystray.MenuItem("Voice Edit: Ctrl+Alt+F (Фиолетовый)", lambda icon, item: None, enabled=False),
+        pystray.MenuItem("AI Lookup: Ctrl+Alt+T (Циан)", lambda icon, item: None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("STT: Whisper large-v3-turbo", lambda icon, item: None, enabled=False),
         pystray.MenuItem("SLM: Qwen 2.5 (Voice Edit)", lambda icon, item: None, enabled=False),
@@ -1177,8 +1178,12 @@ class RecordingOverlay:
         self._dashboard_visible = False
 
     def _create_dashboard(self):
-        """Премиальный Dashboard WhisperType AI с метриками, историей и статусом движков."""
+        """Премиальный Dashboard Dicto AI в стиле Liquid Glass с хоткеями, историей и свитчером моделей."""
         import tkinter as tk
+        try:
+            from floating_card import apply_liquid_glass_style
+        except Exception:
+            apply_liquid_glass_style = None
 
         if self._dashboard_win:
             self._destroy_dashboard()
@@ -1186,61 +1191,89 @@ class RecordingOverlay:
 
         # -- Design Tokens --
         BG = "#0b0c16"
-        CARD = "#121324"
+        CARD = "#121424"
         CARD_BORDER = "#1f2238"
         BORDER = "#252846"
-        ACCENT = "#ef4444"
-        GREEN = "#10b981"
-        AMBER = "#f59e0b"
-        PURPLE = "#8b5cf6"
+        ACCENT = "#00d2ff"      # Неоновый циан Dicto
+        GREEN = "#10b981"       # Зеленый диктовки
+        AMBER = "#f59e0b"       # Оранжевый времени
+        PURPLE = "#a855f7"      # Фиолетовый Voice Edit
         PURPLE_BG = "#261b40"
-        TEXT = "#f3f4f6"
-        TEXT2 = "#9ca3af"
-        TEXT3 = "#6b7280"
+        CYAN_BG = "#0a273b"
+        GREEN_BG = "#10281b"
+        TEXT = "#f8fafc"
+        TEXT2 = "#94a3b8"
+        TEXT3 = "#64748b"
         DIVIDER = "#181a2e"
         BTN = "#15172b"
         BTN_HOVER = "#242746"
         CALM_ON_BG = "#10281b"
         CALM_ON_HOVER = "#183e29"
-        LOG_ROW_HOVER = "#131428"
+        LOG_ROW_HOVER = "#13152c"
         COPIED_BG = "#133824"
-        WIDTH = 380
+        WIDTH = 410
 
         win = tk.Toplevel(self.root)
+        win.title("Dicto AI Dashboard")
         win.overrideredirect(True)
         win.attributes("-topmost", True)
+        win.attributes("-alpha", 0.95)
         win.configure(bg=BORDER)
+
+        if apply_liquid_glass_style:
+            apply_liquid_glass_style(win)
+
+        # Drag & Drop окна за шапку
+        drag_state = {"x": 0, "y": 0}
+
+        def on_dash_drag_start(event):
+            drag_state["x"] = event.x_root - win.winfo_x()
+            drag_state["y"] = event.y_root - win.winfo_y()
+
+        def on_dash_drag_motion(event):
+            nx = event.x_root - drag_state["x"]
+            ny = event.y_root - drag_state["y"]
+            win.geometry(f"+{nx}+{ny}")
 
         # Внешний контейнер (1px Border)
         inner = tk.Frame(win, bg=BG)
         inner.pack(fill="both", expand=True, padx=1, pady=1)
 
-        # Верхняя акцентная полоска
-        accent_stripe = tk.Frame(inner, bg=ACCENT, height=2)
+        # Верхняя акцентная полоска в стиле Dicto
+        accent_stripe = tk.Frame(inner, bg=ACCENT, height=2, cursor="size_all")
         accent_stripe.pack(fill="x")
+        accent_stripe.bind("<Button-1>", on_dash_drag_start)
+        accent_stripe.bind("<B1-Motion>", on_dash_drag_motion)
 
         # Главная область
         main = tk.Frame(inner, bg=BG)
-        main.pack(fill="both", expand=True, padx=20, pady=(16, 18))
+        main.pack(fill="both", expand=True, padx=18, pady=(14, 16))
 
         # Минимальная ширина
-        spacer = tk.Frame(main, bg=BG, height=0, width=WIDTH - 40)
+        spacer = tk.Frame(main, bg=BG, height=0, width=WIDTH - 36)
         spacer.pack(fill="x")
         spacer.pack_propagate(False)
 
-        # -- Header --
-        hdr = tk.Frame(main, bg=BG)
+        # -- Header с брендом Dicto --
+        hdr = tk.Frame(main, bg=BG, cursor="size_all")
         hdr.pack(fill="x", pady=(0, 4))
+        hdr.bind("<Button-1>", on_dash_drag_start)
+        hdr.bind("<B1-Motion>", on_dash_drag_motion)
 
-        title_box = tk.Frame(hdr, bg=BG)
+        title_box = tk.Frame(hdr, bg=BG, cursor="size_all")
         title_box.pack(side="left")
+        title_box.bind("<Button-1>", on_dash_drag_start)
+        title_box.bind("<B1-Motion>", on_dash_drag_motion)
 
-        tk.Label(title_box, text="WhisperType",
-                 font=("Segoe UI", 13, "bold"), fg=TEXT, bg=BG).pack(side="left")
+        lbl_title = tk.Label(title_box, text="Dicto",
+                             font=("Segoe UI", 14, "bold"), fg=TEXT, bg=BG, cursor="size_all")
+        lbl_title.pack(side="left")
+        lbl_title.bind("<Button-1>", on_dash_drag_start)
+        lbl_title.bind("<B1-Motion>", on_dash_drag_motion)
 
-        badge_ai = tk.Label(title_box, text="AI v2.0", font=("Segoe UI", 7, "bold"),
-                            fg="#c084fc", bg=PURPLE_BG, padx=5, pady=1)
-        badge_ai.pack(side="left", padx=(7, 0))
+        badge_ai = tk.Label(title_box, text="✦ AI v2.0", font=("Segoe UI", 8, "bold"),
+                            fg=ACCENT, bg=CYAN_BG, padx=6, pady=1)
+        badge_ai.pack(side="left", padx=(8, 0))
 
         close_btn = tk.Label(hdr, text="\u2715", font=("Segoe UI", 11),
                              fg=TEXT3, bg=BG, cursor="hand2", padx=6, pady=2)
@@ -1251,82 +1284,85 @@ class RecordingOverlay:
 
         # -- Status Row --
         status_f = tk.Frame(main, bg=BG)
-        status_f.pack(fill="x", pady=(2, 14))
+        status_f.pack(fill="x", pady=(2, 8))
 
         dot_cv = tk.Canvas(status_f, width=10, height=10, bg=BG, highlightthickness=0)
         dot_cv.pack(side="left", padx=(0, 7), pady=3)
 
         if recording:
-            dot_color, status_text = ACCENT, "Recording..."
+            dot_color, status_text = "#ef4444", "Запись..."
         elif model is not None:
-            dot_color, status_text = GREEN, "Ready"
+            dot_color, status_text = GREEN, "Готов к работе"
         else:
-            dot_color, status_text = "#71717a", "Loading model..."
+            dot_color, status_text = "#71717a", "Загрузка моделей..."
 
         dot_cv.create_oval(1, 1, 9, 9, fill=dot_color, outline=dot_color)
 
         tk.Label(status_f, text=status_text, font=("Segoe UI", 9, "bold"),
                  fg=TEXT2, bg=BG).pack(side="left")
 
-        # Хоткеи справа
-        hk_frame = tk.Frame(status_f, bg=BG)
-        hk_frame.pack(side="right")
+        # -- Блок РЕЖИМЫ И ХОТКЕИ (соответствие цветам эквалайзера) --
+        modes_box = tk.Frame(main, bg=CARD, padx=10, pady=8)
+        modes_box.pack(fill="x", pady=(4, 10))
 
-        tk.Label(hk_frame, text="D:", font=("Segoe UI", 8, "bold"), fg=TEXT3, bg=BG).pack(side="left")
-        tk.Label(hk_frame, text="Ctrl+Alt+D", font=("Consolas", 8), fg=TEXT2, bg="#15172b", padx=3, pady=1).pack(side="left", padx=(2, 6))
+        def make_mode_row(parent, key_txt, name_txt, desc_txt, fg_chip, bg_chip):
+            r = tk.Frame(parent, bg=CARD)
+            r.pack(fill="x", pady=2)
 
-        tk.Label(hk_frame, text="F:", font=("Segoe UI", 8, "bold"), fg="#a78bfa", bg=BG).pack(side="left")
-        tk.Label(hk_frame, text="Ctrl+Alt+F", font=("Consolas", 8, "bold"), fg="#c084fc", bg=PURPLE_BG, padx=3, pady=1).pack(side="left", padx=(2, 0))
+            k_lbl = tk.Label(r, text=key_txt, font=("Consolas", 8, "bold"),
+                             fg=fg_chip, bg=bg_chip, padx=6, pady=1, width=11, anchor="center")
+            k_lbl.pack(side="left")
 
-        # -- Разделитель --
-        tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(0, 12))
+            title_lbl = tk.Label(r, text=name_txt, font=("Segoe UI", 8, "bold"),
+                                 fg=TEXT, bg=CARD)
+            title_lbl.pack(side="left", padx=(8, 4))
 
-        # -- Метрики TODAY (3 карточки) --
+            desc_lbl = tk.Label(r, text=f"• {desc_txt}", font=("Segoe UI", 8),
+                                fg=TEXT3, bg=CARD)
+            desc_lbl.pack(side="left")
+
+        make_mode_row(modes_box, "Ctrl+Alt+D", "Диктовка", "вставка речи на месте", GREEN, GREEN_BG)
+        make_mode_row(modes_box, "Ctrl+Alt+F", "Voice Edit", "исправление текста", PURPLE, PURPLE_BG)
+        make_mode_row(modes_box, "Ctrl+Alt+T", "AI Lookup", "перевод у курсора", ACCENT, CYAN_BG)
+
+        # -- Компактная полоска СЕГОДНЯ (TODAY) --
         dict_count, edit_count, total_sec = get_today_stats()
         minutes = total_sec / 60
 
-        tk.Label(main, text="TODAY", font=("Segoe UI", 8, "bold"),
-                 fg=TEXT3, bg=BG).pack(anchor="w", pady=(0, 8))
+        stats_strip = tk.Frame(main, bg=BG)
+        stats_strip.pack(fill="x", pady=(0, 10))
 
-        cards_row = tk.Frame(main, bg=BG)
-        cards_row.pack(fill="x", pady=(0, 14))
+        tk.Label(stats_strip, text="СЕГОДНЯ:", font=("Segoe UI", 7, "bold"),
+                 fg=TEXT3, bg=BG).pack(side="left", padx=(0, 6))
 
-        def make_stat_card(parent, value, label, accent_color, pad_kw):
-            wrapper = tk.Frame(parent, bg=CARD_BORDER)
-            wrapper.pack(side="left", expand=True, fill="x", **pad_kw)
+        tk.Label(stats_strip, text=f"● {dict_count}", font=("Segoe UI", 8, "bold"),
+                 fg=GREEN, bg=BG).pack(side="left")
+        tk.Label(stats_strip, text="диктов.", font=("Segoe UI", 7),
+                 fg=TEXT2, bg=BG).pack(side="left", padx=(2, 8))
 
-            card_inner = tk.Frame(wrapper, bg=CARD)
-            card_inner.pack(fill="both", expand=True, padx=1, pady=1)
+        tk.Label(stats_strip, text=f"● {edit_count}", font=("Segoe UI", 8, "bold"),
+                 fg=PURPLE, bg=BG).pack(side="left")
+        tk.Label(stats_strip, text="AI действий", font=("Segoe UI", 7),
+                 fg=TEXT2, bg=BG).pack(side="left", padx=(2, 8))
 
-            accent_bar = tk.Frame(card_inner, bg=accent_color, width=3)
-            accent_bar.pack(side="left", fill="y")
-            accent_bar.pack_propagate(False)
-
-            content = tk.Frame(card_inner, bg=CARD, padx=8, pady=8)
-            content.pack(side="left", fill="both", expand=True)
-
-            tk.Label(content, text=str(value), font=("Segoe UI", 18, "bold"),
-                     fg=TEXT, bg=CARD).pack(anchor="w")
-            tk.Label(content, text=label, font=("Segoe UI", 7),
-                     fg=TEXT2, bg=CARD).pack(anchor="w", pady=(1, 0))
-
-        make_stat_card(cards_row, dict_count, "Dictations", GREEN, {"padx": (0, 3)})
-        make_stat_card(cards_row, edit_count, "Voice Edits", PURPLE, {"padx": (3, 3)})
-        make_stat_card(cards_row, f"{minutes:.1f}", "Min Saved", AMBER, {"padx": (3, 0)})
+        tk.Label(stats_strip, text=f"● {minutes:.1f} мин", font=("Segoe UI", 8, "bold"),
+                 fg=AMBER, bg=BG).pack(side="left")
+        tk.Label(stats_strip, text="сэкономлено", font=("Segoe UI", 7),
+                 fg=TEXT2, bg=BG).pack(side="left", padx=(2, 0))
 
         # -- Разделитель --
-        tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(0, 12))
+        tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(0, 8))
 
-        # -- История --
-        logs = get_recent_logs(8)
+        # -- История ИСТОРИЯ (увеличенная, 12 записей) --
+        logs = get_recent_logs(12)
 
         history_hdr = tk.Frame(main, bg=BG)
-        history_hdr.pack(fill="x", pady=(0, 8))
+        history_hdr.pack(fill="x", pady=(0, 6))
 
-        tk.Label(history_hdr, text="HISTORY", font=("Segoe UI", 8, "bold"),
+        tk.Label(history_hdr, text="ИСТОРИЯ", font=("Segoe UI", 8, "bold"),
                  fg=TEXT3, bg=BG).pack(side="left")
 
-        tk.Label(history_hdr, text="click to copy", font=("Segoe UI", 7),
+        tk.Label(history_hdr, text="кликните для копирования", font=("Segoe UI", 7),
                  fg=TEXT3, bg=BG).pack(side="right")
 
         if logs:
@@ -1344,10 +1380,16 @@ class RecordingOverlay:
                 tk.Label(row, text=time_display, font=("Consolas", 8),
                          fg=TEXT3, bg=BG, width=time_width, anchor="w").pack(side="left")
 
-                is_edit = entry.get("type") == "edit"
-                if is_edit:
-                    tk.Label(row, text="\u2726 Edit", font=("Segoe UI", 7, "bold"),
-                             fg="#c084fc", bg=PURPLE_BG, padx=4, pady=0).pack(side="left", padx=(4, 6))
+                entry_type = entry.get("type")
+                if entry_type == "lookup":
+                    tk.Label(row, text="✦ Lookup", font=("Segoe UI", 7, "bold"),
+                             fg=ACCENT, bg=CYAN_BG, padx=4, pady=0).pack(side="left", padx=(4, 6))
+                    prompt_txt = entry.get("prompt", "")
+                    res_txt = entry.get("text", "")
+                    preview = f"{prompt_txt} \u2192 {res_txt}" if prompt_txt else res_txt
+                elif entry_type == "edit":
+                    tk.Label(row, text="✦ Edit", font=("Segoe UI", 7, "bold"),
+                             fg=PURPLE, bg=PURPLE_BG, padx=4, pady=0).pack(side="left", padx=(4, 6))
                     prompt_txt = entry.get("prompt", "")
                     res_txt = entry.get("text", "")
                     preview = f"\u00ab{prompt_txt}\u00bb \u2192 {res_txt}"
@@ -1360,7 +1402,7 @@ class RecordingOverlay:
                         tk.Frame(row, bg=BG, width=28).pack(side="left")
                     preview = entry.get("text", "")
 
-                max_chars = 34 if is_today else 28
+                max_chars = 38 if is_today else 32
                 if len(preview) > max_chars:
                     preview = preview[:max_chars] + "\u2026"
 
@@ -1385,41 +1427,56 @@ class RecordingOverlay:
                     w.bind("<Leave>", lambda e, ws=all_widgets: [
                         x.configure(bg=BG) for x in ws])
         else:
-            tk.Label(main, text="No recordings yet",
+            tk.Label(main, text="Записей пока нет",
                      font=("Segoe UI", 8), fg=TEXT3, bg=BG).pack(anchor="w", pady=(0, 4))
 
         # -- Разделитель --
-        tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(12, 10))
+        tk.Frame(main, bg=DIVIDER, height=1).pack(fill="x", pady=(10, 8))
 
-        # -- Блок ENGINES (STT & SLM) --
+        # -- Блок ДВИЖКИ (с переключателем моделей Qwen 1.5B ⇄ 0.5B) --
         eng_header = tk.Frame(main, bg=BG)
-        eng_header.pack(fill="x", pady=(0, 6))
+        eng_header.pack(fill="x", pady=(0, 4))
 
-        tk.Label(eng_header, text="ENGINES (STT & SLM)", font=("Segoe UI", 8, "bold"),
+        tk.Label(eng_header, text="ДВИЖКИ (STT & SLM)", font=("Segoe UI", 8, "bold"),
                  fg=TEXT3, bg=BG).pack(side="left")
 
         eng_btns = tk.Frame(main, bg=BG)
-        eng_btns.pack(fill="x", pady=(0, 12))
+        eng_btns.pack(fill="x", pady=(0, 10))
 
         btn_asr = tk.Label(eng_btns, text="● Whisper Turbo", font=("Segoe UI", 8, "bold"),
                            fg="#22c55e", bg="#10281b", padx=6, pady=5)
         btn_asr.pack(side="left", expand=True, fill="x", padx=(0, 3))
 
-        slm_model_name = "Qwen 2.5-1.5B"
-        if post_processor and hasattr(post_processor, "active_model"):
-            slm_model_name = "Qwen 2.5-1.5B" if "1.5b" in getattr(post_processor, "active_model", "") else "Qwen 2.5-0.5B"
+        curr_cfg = load_config()
+        curr_model = curr_cfg.get("smart_post_processing", {}).get("model", "qwen2.5-1.5b")
+        is_15b = "1.5b" in curr_model
+        model_display = "● Qwen 2.5-1.5B (⇄ 0.5B)" if is_15b else "● Qwen 2.5-0.5B (⇄ 1.5B)"
 
-        btn_slm = tk.Label(eng_btns, text=f"● {slm_model_name} (Voice Edit)", font=("Segoe UI", 8, "bold"),
-                           fg="#c084fc", bg=PURPLE_BG, padx=6, pady=5)
+        def toggle_slm_model():
+            target_model = "qwen2.5-0.5b" if is_15b else "qwen2.5-1.5b"
+            target_path = "models/qwen2.5-0.5b-instruct-q4_k_m.gguf" if is_15b else "models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+            save_config({
+                "smart_post_processing": {
+                    "model": target_model,
+                    "model_path": target_path
+                }
+            })
+            self._dash_restart()
+
+        btn_slm = tk.Label(eng_btns, text=model_display, font=("Segoe UI", 8, "bold"),
+                           fg=PURPLE, bg=PURPLE_BG, padx=6, pady=5, cursor="hand2")
         btn_slm.pack(side="left", expand=True, fill="x", padx=(3, 0))
+        btn_slm.bind("<Button-1>", lambda e: toggle_slm_model())
+        btn_slm.bind("<Enter>", lambda e: btn_slm.configure(bg="#3a2562"))
+        btn_slm.bind("<Leave>", lambda e: btn_slm.configure(bg=PURPLE_BG))
 
-        # -- Action Buttons --
+        # -- Кнопки действий --
         btns = tk.Frame(main, bg=BG)
         btns.pack(fill="x")
 
         def make_action_btn(parent, text, command, bg_c=BTN, hover_c=BTN_HOVER, fg_c=TEXT):
             btn = tk.Label(parent, text=text, font=("Segoe UI Semibold", 8),
-                           fg=fg_c, bg=bg_c, padx=9, pady=6, cursor="hand2")
+                           fg=fg_c, bg=bg_c, padx=8, pady=6, cursor="hand2")
             btn.pack(side="left", expand=True, fill="x", padx=2)
             btn.bind("<Button-1>", lambda e: command())
             btn.bind("<Enter>", lambda e: btn.configure(bg=hover_c))
@@ -1435,14 +1492,14 @@ class RecordingOverlay:
                 pass
 
         if calm_mode:
-            make_action_btn(btns, "\u2713 Calm", self._dash_toggle_calm,
+            make_action_btn(btns, "✓ Calm", self._dash_toggle_calm,
                             CALM_ON_BG, CALM_ON_HOVER)
         else:
             make_action_btn(btns, "Calm Mode", self._dash_toggle_calm)
 
-        make_action_btn(btns, "Logs", open_logs)
-        make_action_btn(btns, "\u21bb Restart", self._dash_restart)
-        make_action_btn(btns, "\u23fb Quit", self._dash_quit)
+        make_action_btn(btns, "Логи", open_logs)
+        make_action_btn(btns, "⟳ Перезапуск", self._dash_restart)
+        make_action_btn(btns, "✕ Выход", self._dash_quit)
 
         # -- Позиционирование и анимация --
         win.update_idletasks()
@@ -1452,7 +1509,7 @@ class RecordingOverlay:
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
 
-        x = screen_w - win_w - 16
+        x = screen_w - win_w - 18
         y_end = screen_h - win_h - 52
         y_start = y_end + 20
 
@@ -1780,7 +1837,10 @@ def stop_recording_and_transcribe():
                 if overlay and overlay.root:
                     overlay.root.after(0, _display)
 
-                append_to_history(f"[AI-LOOKUP] '{ctx.selected_text}' + '{inst}' -> '{res}'")
+                clean_sel = (ctx.selected_text or "").replace("\r", "").replace("\n", " ").strip()
+                clean_inst = (inst or "").replace("\r", "").replace("\n", " ").strip()
+                clean_res = (res or "").replace("\r", "").replace("\n", " ").strip()
+                append_to_history(f"[AI-LOOKUP] '{clean_sel}' + '{clean_inst}' -> '{clean_res}'")
 
             threading.Thread(target=_run_lookup_inference, args=(lookup_ctx, instruction), daemon=True).start()
             _active_ai_lookup_context = None
