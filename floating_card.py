@@ -249,12 +249,12 @@ class FloatingCardWindow:
         for widget in self.window.winfo_children():
             widget.destroy()
 
-        main_frame = tk.Frame(self.window, bg=self.BG_MAIN, padx=16, pady=14)
+        main_frame = tk.Frame(self.window, bg=self.BG_MAIN, padx=12, pady=10)
         main_frame.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
 
-        # 1. Header (прибит к верху)
+        # 1. Header: шильдик слева, кнопки "Копировать" и "Закрыть" справа
         header = tk.Frame(main_frame, bg=self.BG_MAIN)
-        header.pack(side=tk.TOP, fill=tk.X, pady=(0, 8))
+        header.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
 
         badge = tk.Label(
             header,
@@ -267,50 +267,53 @@ class FloatingCardWindow:
         )
         badge.pack(side=tk.LEFT)
 
-        btn_close = tk.Label(
-            header,
-            text="✕",
-            bg=self.BG_MAIN,
-            fg=self.MUTED_TEXT,
-            font=(self.FONT_FAMILY, 10),
-            cursor="hand2"
-        )
-        btn_close.pack(side=tk.RIGHT)
-        btn_close.bind("<Button-1>", lambda e: self.dismiss(restore_clipboard=True))
+        controls = tk.Frame(header, bg=self.BG_MAIN)
+        controls.pack(side=tk.RIGHT)
 
-        # 2. Footer с кнопкой копирования (прибит строго к низу ДО текстового фрейма!)
-        footer = tk.Frame(main_frame, bg=self.BG_MAIN)
-        footer.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
-
-        hint_label = tk.Label(
-            footer,
-            text="Esc для закрытия",
-            bg=self.BG_MAIN,
-            fg=self.MUTED_TEXT,
-            font=(self.FONT_FAMILY, 8)
-        )
-        hint_label.pack(side=tk.LEFT)
-
+        # Кнопка копирования без текста: компактная иконка в шапке
         self._btn_copy = tk.Label(
-            footer,
-            text="📋 Скопировать",
+            controls,
+            text="📋",
             bg=self.BTN_BG,
             fg=self.ACCENT_CYAN,
-            font=(self.FONT_FAMILY_TITLE, 9, "bold"),
-            padx=16,
-            pady=7,
+            font=(self.FONT_FAMILY_TITLE, 9),
+            padx=7,
+            pady=2,
             cursor="hand2"
         )
-        self._btn_copy.pack(side=tk.RIGHT)
+        self._btn_copy.pack(side=tk.LEFT, padx=(0, 6))
         self._btn_copy.bind("<Button-1>", lambda e: self.copy_to_clipboard())
         self._btn_copy.bind("<Enter>", lambda e: self._btn_copy.config(bg=self.BTN_HOVER))
         self._btn_copy.bind("<Leave>", lambda e: self._btn_copy.config(bg=self.BTN_BG))
 
-        # 3. Текстовое тело в капсуле со скроллбаром (заполняет ВСЕ пространство между header и footer)
+        btn_close = tk.Label(
+            controls,
+            text="✕",
+            bg=self.BG_MAIN,
+            fg=self.MUTED_TEXT,
+            font=(self.FONT_FAMILY, 9),
+            padx=4,
+            pady=2,
+            cursor="hand2"
+        )
+        btn_close.pack(side=tk.LEFT)
+        btn_close.bind("<Button-1>", lambda e: self.dismiss(restore_clipboard=True))
+        btn_close.bind("<Enter>", lambda e: btn_close.config(fg=self.TEXT_COLOR))
+        btn_close.bind("<Leave>", lambda e: btn_close.config(fg=self.MUTED_TEXT))
+
+        # 2. Текстовое тело в капсуле с ультратонким кастомным скролл-индикатором
         txt_frame = tk.Frame(main_frame, bg=self.BG_CARD)
         txt_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
-        scrollbar = tk.Scrollbar(txt_frame, orient=tk.VERTICAL)
+        scroll_canvas = tk.Canvas(
+            txt_frame,
+            width=6,
+            bg=self.BG_CARD,
+            highlightthickness=0,
+            bd=0
+        )
+        scroll_canvas.pack(side=tk.RIGHT, fill=tk.Y, padx=(1, 3), pady=4)
+
         txt = tk.Text(
             txt_frame,
             bg=self.BG_CARD,
@@ -319,17 +322,55 @@ class FloatingCardWindow:
             wrap=tk.WORD,
             relief=tk.FLAT,
             padx=10,
-            pady=10,
+            pady=8,
             highlightthickness=0,
             selectbackground=self.ACCENT_GLOW,
-            selectforeground=self.ACCENT_CYAN,
-            yscrollcommand=scrollbar.set
+            selectforeground=self.ACCENT_CYAN
         )
-        scrollbar.config(command=txt.yview)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         txt.insert(tk.END, content)
         txt.config(state=tk.DISABLED)
         txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        # Кастомный скролл: полупрозрачная тонкая таблетка со скругленными концами
+        def _update_scrollbar(first_str, last_str):
+            try:
+                first = float(first_str)
+                last = float(last_str)
+            except (ValueError, TypeError):
+                return
+
+            scroll_canvas.delete("all")
+            # Если текст целиком помещается в окно - скролл скрыт
+            if first <= 0.0 and last >= 1.0:
+                return
+
+            c_h = scroll_canvas.winfo_height()
+            if c_h <= 12:
+                return
+
+            thumb_top = int(first * c_h)
+            thumb_bottom = int(last * c_h)
+            min_pill = 24
+            if thumb_bottom - thumb_top < min_pill:
+                diff = min_pill - (thumb_bottom - thumb_top)
+                thumb_top = max(0, thumb_top - diff // 2)
+                thumb_bottom = min(c_h, thumb_top + min_pill)
+                if thumb_bottom == c_h:
+                    thumb_top = max(0, c_h - min_pill)
+
+            x = 3
+            y1 = thumb_top + 2
+            y2 = thumb_bottom - 2
+            if y2 > y1:
+                scroll_canvas.create_line(
+                    x, y1, x, y2,
+                    width=4,
+                    fill="#3b4261",
+                    capstyle=tk.ROUND,
+                    tags="thumb"
+                )
+
+        txt.config(yscrollcommand=_update_scrollbar)
 
         # Колесико мыши для скроллинга
         def _on_mousewheel(event):
@@ -337,12 +378,26 @@ class FloatingCardWindow:
                 txt.yview_scroll(int(-1 * (event.delta / 120)), "units")
             except Exception:
                 pass
-        txt.bind("<MouseWheel>", _on_mousewheel)
 
-        # Динамический расчет высоты под контент
+        txt.bind("<MouseWheel>", _on_mousewheel)
+        scroll_canvas.bind("<MouseWheel>", _on_mousewheel)
+
+        # Перетаскивание пальцем / курсором по тонкой полоске скролла
+        def _on_canvas_drag(event):
+            c_h = scroll_canvas.winfo_height()
+            if c_h > 0:
+                fraction = max(0.0, min(1.0, event.y / c_h))
+                txt.yview_moveto(fraction)
+
+        scroll_canvas.bind("<B1-Motion>", _on_canvas_drag)
+        scroll_canvas.bind("<Button-1>", _on_canvas_drag)
+        scroll_canvas.bind("<Enter>", lambda e: scroll_canvas.itemconfig("thumb", fill="#60a5fa"))
+        scroll_canvas.bind("<Leave>", lambda e: scroll_canvas.itemconfig("thumb", fill="#3b4261"))
+
+        # Динамический расчет высоты под контент (без лишнего футера)
         self.window.update_idletasks()
         lines = content.count("\n") + len(content) // 48 + 1
-        target_h = min(self.max_h, max(180, 130 + lines * 22))
+        target_h = min(self.max_h, max(140, 80 + lines * 22))
         self.re_anchor(self.card_w, target_h)
 
         # Фокус на окно для мгновенного закрытия по Escape
@@ -365,7 +420,7 @@ class FloatingCardWindow:
 
         if self._btn_copy and self.is_alive():
             try:
-                self._btn_copy.config(text="✓ Скопировано!", fg=self.GREEN_SUCCESS)
+                self._btn_copy.config(text="✓", fg=self.GREEN_SUCCESS)
             except Exception:
                 pass
 
@@ -376,7 +431,7 @@ class FloatingCardWindow:
         self._copy_timer_id = None
         if self._btn_copy and self.is_alive():
             try:
-                self._btn_copy.config(text="📋 Скопировать", fg=self.ACCENT_CYAN)
+                self._btn_copy.config(text="📋", fg=self.ACCENT_CYAN)
             except Exception:
                 pass
 
