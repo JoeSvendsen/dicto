@@ -1629,7 +1629,7 @@ def start_recording(play_sound: bool = True):
 
 def stop_recording_and_transcribe():
     """Aufnahme stoppen, transkribieren, Text einfuegen."""
-    global recording, stream, audio_level, _is_draining, _is_transcribing, _current_mode, _active_voice_edit_context
+    global recording, stream, audio_level, _is_draining, _is_transcribing, _current_mode, _active_voice_edit_context, _active_ai_lookup_context
     with _recording_lock:
         if not recording or _is_draining or _is_transcribing:
             return
@@ -1738,55 +1738,56 @@ def stop_recording_and_transcribe():
         eng_tag = "WHISPER"
         append_to_history(f"[PERF-{eng_tag}] {duration:.1f}s Audio в†’ {t_transcribe:.1f}s Transkription ({ratio:.1f}x Echtzeit)")
 
-        if text:
-            if _current_mode == DictationMode.AI_LOOKUP and _active_ai_lookup_context:
-                lookup_ctx = _active_ai_lookup_context
-                instruction = text if text else ""
-                cfg = load_config()
-                ai_cfg = cfg.get("ai_lookup", {})
-                default_action = ai_cfg.get("default_action", "Переведи на русский язык")
+        if _current_mode == DictationMode.AI_LOOKUP and _active_ai_lookup_context:
+            lookup_ctx = _active_ai_lookup_context
+            instruction = text.strip() if text else ""
+            cfg = load_config()
+            ai_cfg = cfg.get("ai_lookup", {})
+            default_action = ai_cfg.get("default_action", "Переведи на русский язык")
+
+            if overlay and overlay.root:
+                def _show_card_loader():
+                    global _floating_card
+                    if _floating_card is None:
+                        from floating_card import FloatingCardWindow
+                        _floating_card = FloatingCardWindow(overlay.root, ai_cfg)
+                    _floating_card.show_loading(
+                        session_id=lookup_ctx.session_id,
+                        cursor_x=lookup_ctx.cursor_x,
+                        cursor_y=lookup_ctx.cursor_y,
+                        work_area=lookup_ctx.work_area,
+                        context=lookup_ctx
+                    )
+                overlay.root.after(0, _show_card_loader)
+
+            def _run_lookup_inference(ctx, inst):
+                global _floating_card
+                if post_processor:
+                    res = post_processor.lookup(
+                        selected_text=ctx.selected_text,
+                        instruction=inst,
+                        default_action=default_action,
+                        lock_timeout=float(ai_cfg.get("lock_timeout_sec", 5.0))
+                    )
+                else:
+                    res = "Ошибка: SmartPostProcessor не инициализирован."
+
+                def _display():
+                    global _floating_card
+                    if _floating_card and _floating_card.is_alive() and _floating_card.current_session_id == ctx.session_id:
+                        _floating_card.show_content(ctx.session_id, "AI LOOKUP", res)
 
                 if overlay and overlay.root:
-                    def _show_card_loader():
-                        global _floating_card
-                        if _floating_card is None:
-                            from floating_card import FloatingCardWindow
-                            _floating_card = FloatingCardWindow(overlay.root, ai_cfg)
-                        _floating_card.show_loading(
-                            session_id=lookup_ctx.session_id,
-                            cursor_x=lookup_ctx.cursor_x,
-                            cursor_y=lookup_ctx.cursor_y,
-                            work_area=lookup_ctx.work_area,
-                            context=lookup_ctx
-                        )
-                    overlay.root.after(0, _show_card_loader)
+                    overlay.root.after(0, _display)
 
-                def _run_lookup_inference(ctx, inst):
-                    global _floating_card
-                    if post_processor:
-                        res = post_processor.lookup(
-                            selected_text=ctx.selected_text,
-                            instruction=inst,
-                            default_action=default_action,
-                            lock_timeout=float(ai_cfg.get("lock_timeout_sec", 5.0))
-                        )
-                    else:
-                        res = "Ошибка: SmartPostProcessor не инициализирован."
+                append_to_history(f"[AI-LOOKUP] '{ctx.selected_text}' + '{inst}' -> '{res}'")
 
-                    def _display():
-                        if _floating_card and _floating_card.is_alive() and _floating_card.current_session_id == ctx.session_id:
-                            _floating_card.show_content(ctx.session_id, "AI LOOKUP", res)
+            threading.Thread(target=_run_lookup_inference, args=(lookup_ctx, instruction), daemon=True).start()
+            _active_ai_lookup_context = None
+            _current_mode = DictationMode.IDLE
+            return
 
-                    if overlay and overlay.root:
-                        overlay.root.after(0, _display)
-
-                    append_to_history(f"[AI-LOOKUP] '{ctx.selected_text}' + '{inst}' -> '{res}'")
-
-                threading.Thread(target=_run_lookup_inference, args=(lookup_ctx, instruction), daemon=True).start()
-                _active_ai_lookup_context = None
-                _current_mode = DictationMode.IDLE
-                return
-
+        if text:
             if _current_mode == DictationMode.VOICE_EDIT and _active_voice_edit_context:
                 cfg = load_config()
                 if post_processor:
