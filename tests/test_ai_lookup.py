@@ -55,12 +55,20 @@ class TestAILookupSLM(unittest.TestCase):
         self.processor.initialize()
 
     def test_lookup_system_prompt_rules(self):
-        """Проверка строгих правил краткости и отсутствия клише в LOOKUP_SYSTEM_PROMPT."""
+        """Проверка строгих правил краткости и языкового якоря в LOOKUP_SYSTEM_PROMPT."""
         prompt = LOOKUP_SYSTEM_PROMPT
         self.assertIn("СТРОГО по существу", prompt)
-        self.assertIn("КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО добавлять мета-информацию", prompt)
+        self.assertIn("ИСКЛЮЧИТЕЛЬНО РУССКИЙ", prompt)
+        self.assertIn("Remote Agents", prompt)
+        self.assertIn("ханьцзы", prompt)
         self.assertIn("Вот ваш перевод", prompt)
-        self.assertIn("ТОЛЬКО высококачественный перевод", prompt)
+
+    def test_sanitize_lookup_response_filters_cjk_glyphs(self):
+        """Фильтрация китайских иероглифов из ответа SLM (Zero CJK Guard)."""
+        raw = "Различия между Remote Agents: в本地机器 без необходимости."
+        res = sanitize_lookup_response(raw)
+        self.assertNotIn("本地机器", res)
+        self.assertEqual(res, "Различия между Remote Agents: в без необходимости.")
 
     def test_sanitize_lookup_response_removes_prefixes(self):
         """Срезание паразитных преамбул ('Вот перевод:', 'Конечно, перевожу:')."""

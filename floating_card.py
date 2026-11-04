@@ -1,6 +1,7 @@
 """
 floating_card.py
 Плавающая немодальная карточка быстрого просмотра (AI Lookup & Floating Popup).
+Стиль 2026: Liquid Frosted Glass (Жидкое матовое стекло) и нативные скругленные углы Windows 11.
 Архитектурные гарантии:
 - D-01: Discard Guard по токену session_id и проверка is_alive();
 - D-02: Поддержка виртуального экрана Win32 rcWork и отрицательных координат;
@@ -13,6 +14,8 @@ import tkinter as tk
 from tkinter import ttk
 import pyperclip
 from typing import Optional, Tuple
+import ctypes
+import os
 
 
 def calculate_card_coordinates(
@@ -48,18 +51,80 @@ def calculate_card_coordinates(
     return x, y
 
 
-class FloatingCardWindow:
-    """Плавающая темная карточка вывода результатов анализа текста."""
+def apply_liquid_glass_style(window: tk.Toplevel):
+    """
+    Применяет нативный Windows 11 Liquid Acrylic Backdrop и скругленные углы DWM (2026 UI).
+    """
+    try:
+        if not hasattr(ctypes, "windll") or not hasattr(ctypes.windll, "dwmapi"):
+            return
+        if not hasattr(window, "winfo_id"):
+            return
 
-    BG_MAIN = "#0b0c16"
-    BG_CARD = "#121324"
-    BORDER_COLOR = "#1f2238"
-    TEXT_COLOR = "#e2e8f0"
+        try:
+            window.update_idletasks()
+            hwnd = window.winfo_id()
+        except Exception:
+            return
+
+        if not isinstance(hwnd, int) or hwnd <= 0:
+            return
+        root_hwnd = ctypes.windll.user32.GetAncestor(hwnd, 2)  # GA_ROOT
+        if not root_hwnd:
+            root_hwnd = hwnd
+
+        # 1. Windows 11 DWM скругление углов (DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2)
+        DWMWA_WINDOW_CORNER_PREFERENCE = 33
+        DWMWCP_ROUND = ctypes.c_int(2)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            root_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
+            ctypes.byref(DWMWCP_ROUND), ctypes.sizeof(DWMWCP_ROUND)
+        )
+
+        # 2. Настоящее жидкое матовое стекло / Acrylic Blur (DWMWA_SYSTEMBACKDROP_TYPE = 38, DWMSBT_TRANSIENTWINDOW = 3)
+        DWMWA_SYSTEMBACKDROP_TYPE = 38
+        DWMSBT_TRANSIENTWINDOW = ctypes.c_int(3)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            root_hwnd, DWMWA_SYSTEMBACKDROP_TYPE,
+            ctypes.byref(DWMSBT_TRANSIENTWINDOW), ctypes.sizeof(DWMSBT_TRANSIENTWINDOW)
+        )
+
+        # 3. Темный режим DWM (DWMWA_USE_IMMERSIVE_DARK_MODE = 20)
+        DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+        dark_val = ctypes.c_int(1)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            root_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            ctypes.byref(dark_val), ctypes.sizeof(dark_val)
+        )
+
+        # 4. Тонкая акцентная граница DWM (DWMWA_BORDER_COLOR = 34, BGR 0x48321a)
+        DWMWA_BORDER_COLOR = 34
+        border_col = ctypes.c_int(0x48321a)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            root_hwnd, DWMWA_BORDER_COLOR,
+            ctypes.byref(border_col), ctypes.sizeof(border_col)
+        )
+    except Exception:
+        pass
+
+
+class FloatingCardWindow:
+    """Плавающая карточка в стиле Liquid Frosted Glass (матовое стекло со скруглением)."""
+
+    # Палитра Liquid Frosted Glass 2026
+    BG_MAIN = "#0a0c16"
+    BG_CARD = "#121526"
+    BORDER_COLOR = "#232846"
+    TEXT_COLOR = "#f1f5f9"
     MUTED_TEXT = "#94a3b8"
     ACCENT_CYAN = "#00d2ff"
-    BTN_BG = "#1a1d30"
-    BTN_HOVER = "#262b47"
+    ACCENT_GLOW = "#0a273b"
+    BTN_BG = "#191d34"
+    BTN_HOVER = "#242a4a"
     GREEN_SUCCESS = "#10b981"
+
+    FONT_FAMILY = "Segoe UI Variable Text"
+    FONT_FAMILY_TITLE = "Segoe UI Variable Display"
 
     def __init__(self, master: tk.Tk, config: Optional[dict] = None):
         self.master = master
@@ -76,9 +141,9 @@ class FloatingCardWindow:
         self._copy_timer_id: Optional[str] = None
         self._dismiss_timer_id: Optional[str] = None
 
-        self.card_w = self.config.get("card_width", 460)
+        self.card_w = self.config.get("card_width", 480)
         self.loader_h = self.config.get("loader_height", 96)
-        self.max_h = self.config.get("card_max_height", 420)
+        self.max_h = self.config.get("card_max_height", 440)
         self.auto_dismiss_sec = self.config.get("auto_dismiss_sec", 45)
 
         self._btn_copy = None
@@ -95,8 +160,8 @@ class FloatingCardWindow:
         work_area: Tuple[int, int, int, int],
         context=None
     ):
-        """Мгновенное отображение лоадера карточки (< 100 мс)."""
-        self.dismiss(restore_clipboard=False)  # Сброс предыдущего окна если было
+        """Мгновенное отображение лоадера карточки (< 100 мс) с DWM скруглением."""
+        self.dismiss(restore_clipboard=False)
         self.is_destroyed = False
         self.current_session_id = session_id
         self.cursor_pos = (cursor_x, cursor_y)
@@ -106,16 +171,19 @@ class FloatingCardWindow:
         self.current_content = ""
 
         self.window = tk.Toplevel(self.master)
-        self.window.title("WhisperAI Lookup")
+        self.window.title("WhisperAI Liquid Card")
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
+        self.window.attributes("-alpha", 0.94)  # Полупрозрачность матового стекла
         self.window.configure(bg=self.BORDER_COLOR)
 
         x, y = calculate_card_coordinates(cursor_x, cursor_y, self.card_w, self.loader_h, work_area)
         self.window.geometry(f"{self.card_w}x{self.loader_h}+{x}+{y}")
 
-        # Внутренний контейнер с паддингом для имитации 1px границы
-        main_frame = tk.Frame(self.window, bg=self.BG_MAIN, padx=14, pady=12)
+        # Применяем нативное DWM скругление и Acrylic blur
+        apply_liquid_glass_style(self.window)
+
+        main_frame = tk.Frame(self.window, bg=self.BG_MAIN, padx=16, pady=12)
         main_frame.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
 
         # Header
@@ -124,12 +192,12 @@ class FloatingCardWindow:
 
         badge = tk.Label(
             header,
-            text="AI LOOKUP",
-            bg="#0e2a38",
+            text="✦ AI АНАЛИЗ",
+            bg=self.ACCENT_GLOW,
             fg=self.ACCENT_CYAN,
-            font=("Segoe UI", 8, "bold"),
-            padx=6,
-            pady=2
+            font=(self.FONT_FAMILY_TITLE, 8, "bold"),
+            padx=8,
+            pady=3
         )
         badge.pack(side=tk.LEFT)
 
@@ -138,7 +206,7 @@ class FloatingCardWindow:
             text="✕",
             bg=self.BG_MAIN,
             fg=self.MUTED_TEXT,
-            font=("Segoe UI", 9),
+            font=(self.FONT_FAMILY, 10),
             cursor="hand2"
         )
         btn_close.pack(side=tk.RIGHT)
@@ -146,18 +214,16 @@ class FloatingCardWindow:
 
         lbl_loading = tk.Label(
             main_frame,
-            text="⚡ Анализирую контекст...",
+            text="⚡ Осмысливаю и формирую ответ...",
             bg=self.BG_MAIN,
             fg=self.TEXT_COLOR,
-            font=("Segoe UI", 10),
+            font=(self.FONT_FAMILY, 10),
             anchor="w"
         )
-        lbl_loading.pack(fill=tk.X, pady=(10, 0))
+        lbl_loading.pack(fill=tk.X, pady=(12, 0))
 
-        # Биндинги
         self.window.bind("<Escape>", lambda e: self.dismiss(restore_clipboard=True))
 
-        # Автоматическое скрытие
         if self.auto_dismiss_sec > 0:
             self._dismiss_timer_id = self.master.after(
                 int(self.auto_dismiss_sec * 1000),
@@ -170,9 +236,10 @@ class FloatingCardWindow:
             return
         x, y = calculate_card_coordinates(self.cursor_pos[0], self.cursor_pos[1], new_w, new_h, self.work_area)
         self.window.geometry(f"{new_w}x{new_h}+{x}+{y}")
+        apply_liquid_glass_style(self.window)
 
     def show_content(self, session_id: int, badge_text: str, content: str):
-        """Отображение готового результата SLM с проверкой session_id (D-01) и re_anchor (D-03)."""
+        """Отображение готового ответа с проверкой session_id (D-01) и re_anchor (D-03)."""
         if session_id != self.current_session_id or not self.is_alive():
             return
 
@@ -181,21 +248,21 @@ class FloatingCardWindow:
         for widget in self.window.winfo_children():
             widget.destroy()
 
-        main_frame = tk.Frame(self.window, bg=self.BG_MAIN, padx=14, pady=12)
+        main_frame = tk.Frame(self.window, bg=self.BG_MAIN, padx=16, pady=14)
         main_frame.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
 
         # Header
         header = tk.Frame(main_frame, bg=self.BG_MAIN)
-        header.pack(fill=tk.X, pady=(0, 8))
+        header.pack(fill=tk.X, pady=(0, 10))
 
         badge = tk.Label(
             header,
-            text=badge_text,
-            bg="#0e2a38",
+            text=badge_text if badge_text.startswith("✦") else f"✦ {badge_text}",
+            bg=self.ACCENT_GLOW,
             fg=self.ACCENT_CYAN,
-            font=("Segoe UI", 8, "bold"),
-            padx=6,
-            pady=2
+            font=(self.FONT_FAMILY_TITLE, 8, "bold"),
+            padx=8,
+            pady=3
         )
         badge.pack(side=tk.LEFT)
 
@@ -204,13 +271,13 @@ class FloatingCardWindow:
             text="✕",
             bg=self.BG_MAIN,
             fg=self.MUTED_TEXT,
-            font=("Segoe UI", 10),
+            font=(self.FONT_FAMILY, 10),
             cursor="hand2"
         )
         btn_close.pack(side=tk.RIGHT)
         btn_close.bind("<Button-1>", lambda e: self.dismiss(restore_clipboard=True))
 
-        # Текстовое тело с поддержкой скролла
+        # Текстовое тело в капсуле
         txt_frame = tk.Frame(main_frame, bg=self.BG_CARD)
         txt_frame.pack(fill=tk.BOTH, expand=True)
 
@@ -218,12 +285,14 @@ class FloatingCardWindow:
             txt_frame,
             bg=self.BG_CARD,
             fg=self.TEXT_COLOR,
-            font=("Segoe UI", 10),
+            font=(self.FONT_FAMILY, 10),
             wrap=tk.WORD,
             relief=tk.FLAT,
-            padx=8,
-            pady=8,
-            highlightthickness=0
+            padx=10,
+            pady=10,
+            highlightthickness=0,
+            selectbackground=self.ACCENT_GLOW,
+            selectforeground=self.ACCENT_CYAN
         )
         txt.insert(tk.END, content)
         txt.config(state=tk.DISABLED)
@@ -231,30 +300,32 @@ class FloatingCardWindow:
 
         # Footer с кнопкой копирования
         footer = tk.Frame(main_frame, bg=self.BG_MAIN)
-        footer.pack(fill=tk.X, pady=(10, 0))
+        footer.pack(fill=tk.X, pady=(12, 0))
 
         self._btn_copy = tk.Label(
             footer,
-            text="📋 Копировать",
+            text="📋 Скопировать",
             bg=self.BTN_BG,
             fg=self.ACCENT_CYAN,
-            font=("Segoe UI", 9, "bold"),
-            padx=12,
+            font=(self.FONT_FAMILY_TITLE, 9, "bold"),
+            padx=14,
             pady=6,
             cursor="hand2"
         )
         self._btn_copy.pack(side=tk.RIGHT)
         self._btn_copy.bind("<Button-1>", lambda e: self.copy_to_clipboard())
+        self._btn_copy.bind("<Enter>", lambda e: self._btn_copy.config(bg=self.BTN_HOVER))
+        self._btn_copy.bind("<Leave>", lambda e: self._btn_copy.config(bg=self.BTN_BG))
 
-        # Расчет высоты и динамическое якорение (D-03)
+        # Динамический расчет высоты под контент
         self.window.update_idletasks()
-        lines = content.count("\n") + len(content) // 45 + 1
-        target_h = min(self.max_h, max(140, 100 + lines * 20))
+        lines = content.count("\n") + len(content) // 48 + 1
+        target_h = min(self.max_h, max(150, 110 + lines * 22))
         self.re_anchor(self.card_w, target_h)
 
     def show_error(self, session_id: int, error_message: str):
         """Отображение ошибки при сбое инференса или таймауте."""
-        self.show_content(session_id, "[ОШИБКА]", error_message)
+        self.show_content(session_id, "✦ ОШИБКА", error_message)
 
     def copy_to_clipboard(self):
         """Копирование контента с after_cancel таймером сброса надписи (D-04, D-07)."""
@@ -276,7 +347,7 @@ class FloatingCardWindow:
         self._copy_timer_id = None
         if self._btn_copy and self.is_alive():
             try:
-                self._btn_copy.config(text="📋 Копировать", fg=self.ACCENT_CYAN)
+                self._btn_copy.config(text="📋 Скопировать", fg=self.ACCENT_CYAN)
             except Exception:
                 pass
 
