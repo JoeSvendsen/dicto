@@ -69,6 +69,7 @@ def apply_liquid_glass_style(window: tk.Toplevel):
 
         if not isinstance(hwnd, int) or hwnd <= 0:
             return
+
         root_hwnd = ctypes.windll.user32.GetAncestor(hwnd, 2)  # GA_ROOT
         if not root_hwnd:
             root_hwnd = hwnd
@@ -141,10 +142,11 @@ class FloatingCardWindow:
         self._copy_timer_id: Optional[str] = None
         self._dismiss_timer_id: Optional[str] = None
 
-        self.card_w = self.config.get("card_width", 480)
+        self.card_w = self.config.get("card_width", 500)
         self.loader_h = self.config.get("loader_height", 96)
-        self.max_h = self.config.get("card_max_height", 440)
-        self.auto_dismiss_sec = self.config.get("auto_dismiss_sec", 45)
+        self.max_h = self.config.get("card_max_height", 480)
+        # По умолчанию 0 = НЕ закрывать автоматически, пользователь закрывает по Esc или кнопке
+        self.auto_dismiss_sec = self.config.get("auto_dismiss_sec", 0)
 
         self._btn_copy = None
 
@@ -174,13 +176,12 @@ class FloatingCardWindow:
         self.window.title("WhisperAI Liquid Card")
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
-        self.window.attributes("-alpha", 0.94)  # Полупрозрачность матового стекла
+        self.window.attributes("-alpha", 0.95)  # Полупрозрачность матового стекла
         self.window.configure(bg=self.BORDER_COLOR)
 
         x, y = calculate_card_coordinates(cursor_x, cursor_y, self.card_w, self.loader_h, work_area)
         self.window.geometry(f"{self.card_w}x{self.loader_h}+{x}+{y}")
 
-        # Применяем нативное DWM скругление и Acrylic blur
         apply_liquid_glass_style(self.window)
 
         main_frame = tk.Frame(self.window, bg=self.BG_MAIN, padx=16, pady=12)
@@ -239,7 +240,7 @@ class FloatingCardWindow:
         apply_liquid_glass_style(self.window)
 
     def show_content(self, session_id: int, badge_text: str, content: str):
-        """Отображение готового ответа с проверкой session_id (D-01) и re_anchor (D-03)."""
+        """Отображение готового ответа с гарантированно видимым футером и кнопкой копирования."""
         if session_id != self.current_session_id or not self.is_alive():
             return
 
@@ -251,9 +252,9 @@ class FloatingCardWindow:
         main_frame = tk.Frame(self.window, bg=self.BG_MAIN, padx=16, pady=14)
         main_frame.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
 
-        # Header
+        # 1. Header (прибит к верху)
         header = tk.Frame(main_frame, bg=self.BG_MAIN)
-        header.pack(fill=tk.X, pady=(0, 10))
+        header.pack(side=tk.TOP, fill=tk.X, pady=(0, 8))
 
         badge = tk.Label(
             header,
@@ -277,10 +278,39 @@ class FloatingCardWindow:
         btn_close.pack(side=tk.RIGHT)
         btn_close.bind("<Button-1>", lambda e: self.dismiss(restore_clipboard=True))
 
-        # Текстовое тело в капсуле
-        txt_frame = tk.Frame(main_frame, bg=self.BG_CARD)
-        txt_frame.pack(fill=tk.BOTH, expand=True)
+        # 2. Footer с кнопкой копирования (прибит строго к низу ДО текстового фрейма!)
+        footer = tk.Frame(main_frame, bg=self.BG_MAIN)
+        footer.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
 
+        hint_label = tk.Label(
+            footer,
+            text="Esc для закрытия",
+            bg=self.BG_MAIN,
+            fg=self.MUTED_TEXT,
+            font=(self.FONT_FAMILY, 8)
+        )
+        hint_label.pack(side=tk.LEFT)
+
+        self._btn_copy = tk.Label(
+            footer,
+            text="📋 Скопировать",
+            bg=self.BTN_BG,
+            fg=self.ACCENT_CYAN,
+            font=(self.FONT_FAMILY_TITLE, 9, "bold"),
+            padx=16,
+            pady=7,
+            cursor="hand2"
+        )
+        self._btn_copy.pack(side=tk.RIGHT)
+        self._btn_copy.bind("<Button-1>", lambda e: self.copy_to_clipboard())
+        self._btn_copy.bind("<Enter>", lambda e: self._btn_copy.config(bg=self.BTN_HOVER))
+        self._btn_copy.bind("<Leave>", lambda e: self._btn_copy.config(bg=self.BTN_BG))
+
+        # 3. Текстовое тело в капсуле со скроллбаром (заполняет ВСЕ пространство между header и footer)
+        txt_frame = tk.Frame(main_frame, bg=self.BG_CARD)
+        txt_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        scrollbar = tk.Scrollbar(txt_frame, orient=tk.VERTICAL)
         txt = tk.Text(
             txt_frame,
             bg=self.BG_CARD,
@@ -292,36 +322,35 @@ class FloatingCardWindow:
             pady=10,
             highlightthickness=0,
             selectbackground=self.ACCENT_GLOW,
-            selectforeground=self.ACCENT_CYAN
+            selectforeground=self.ACCENT_CYAN,
+            yscrollcommand=scrollbar.set
         )
+        scrollbar.config(command=txt.yview)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         txt.insert(tk.END, content)
         txt.config(state=tk.DISABLED)
         txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        # Footer с кнопкой копирования
-        footer = tk.Frame(main_frame, bg=self.BG_MAIN)
-        footer.pack(fill=tk.X, pady=(12, 0))
-
-        self._btn_copy = tk.Label(
-            footer,
-            text="📋 Скопировать",
-            bg=self.BTN_BG,
-            fg=self.ACCENT_CYAN,
-            font=(self.FONT_FAMILY_TITLE, 9, "bold"),
-            padx=14,
-            pady=6,
-            cursor="hand2"
-        )
-        self._btn_copy.pack(side=tk.RIGHT)
-        self._btn_copy.bind("<Button-1>", lambda e: self.copy_to_clipboard())
-        self._btn_copy.bind("<Enter>", lambda e: self._btn_copy.config(bg=self.BTN_HOVER))
-        self._btn_copy.bind("<Leave>", lambda e: self._btn_copy.config(bg=self.BTN_BG))
+        # Колесико мыши для скроллинга
+        def _on_mousewheel(event):
+            try:
+                txt.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            except Exception:
+                pass
+        txt.bind("<MouseWheel>", _on_mousewheel)
 
         # Динамический расчет высоты под контент
         self.window.update_idletasks()
         lines = content.count("\n") + len(content) // 48 + 1
-        target_h = min(self.max_h, max(150, 110 + lines * 22))
+        target_h = min(self.max_h, max(180, 130 + lines * 22))
         self.re_anchor(self.card_w, target_h)
+
+        # Фокус на окно для мгновенного закрытия по Escape
+        try:
+            self.window.focus_force()
+        except Exception:
+            pass
+        self.window.bind("<Escape>", lambda e: self.dismiss(restore_clipboard=True))
 
     def show_error(self, session_id: int, error_message: str):
         """Отображение ошибки при сбое инференса или таймауте."""

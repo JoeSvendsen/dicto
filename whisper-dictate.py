@@ -827,10 +827,10 @@ def load_config() -> dict:
             "max_tokens": 1024,
             "timeout_sec": 10.0,
             "lock_timeout_sec": 5.0,
-            "card_width": 460,
+            "card_width": 500,
             "loader_height": 96,
-            "card_max_height": 420,
-            "auto_dismiss_sec": 45,
+            "card_max_height": 480,
+            "auto_dismiss_sec": 0,
             "default_action": "Переведи на русский язык"
         }
     }
