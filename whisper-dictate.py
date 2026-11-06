@@ -1240,7 +1240,7 @@ class RecordingOverlay:
         inner.pack(fill="both", expand=True, padx=1, pady=1)
 
         # Верхняя акцентная полоска в стиле Dicto
-        accent_stripe = tk.Frame(inner, bg=ACCENT, height=2, cursor="size_all")
+        accent_stripe = tk.Frame(inner, bg=ACCENT, height=2, cursor="fleur")
         accent_stripe.pack(fill="x")
         accent_stripe.bind("<Button-1>", on_dash_drag_start)
         accent_stripe.bind("<B1-Motion>", on_dash_drag_motion)
@@ -1255,18 +1255,18 @@ class RecordingOverlay:
         spacer.pack_propagate(False)
 
         # -- Header с брендом Dicto --
-        hdr = tk.Frame(main, bg=BG, cursor="size_all")
+        hdr = tk.Frame(main, bg=BG, cursor="fleur")
         hdr.pack(fill="x", pady=(0, 4))
         hdr.bind("<Button-1>", on_dash_drag_start)
         hdr.bind("<B1-Motion>", on_dash_drag_motion)
 
-        title_box = tk.Frame(hdr, bg=BG, cursor="size_all")
+        title_box = tk.Frame(hdr, bg=BG, cursor="fleur")
         title_box.pack(side="left")
         title_box.bind("<Button-1>", on_dash_drag_start)
         title_box.bind("<B1-Motion>", on_dash_drag_motion)
 
         lbl_title = tk.Label(title_box, text="Dicto",
-                             font=("Segoe UI", 14, "bold"), fg=TEXT, bg=BG, cursor="size_all")
+                             font=("Segoe UI", 14, "bold"), fg=TEXT, bg=BG, cursor="fleur")
         lbl_title.pack(side="left")
         lbl_title.bind("<Button-1>", on_dash_drag_start)
         lbl_title.bind("<B1-Motion>", on_dash_drag_motion)

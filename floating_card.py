@@ -241,10 +241,10 @@ class FloatingCardWindow:
             font=(self.FONT_FAMILY_TITLE, 8, "bold"),
             padx=8,
             pady=3,
-            cursor="size_all"
+            cursor="fleur"
         )
         badge.pack(side=tk.LEFT)
-        header.config(cursor="size_all")
+        header.config(cursor="fleur")
         self._enable_drag(header, badge, main_frame)
 
         btn_close = tk.Label(
@@ -309,10 +309,10 @@ class FloatingCardWindow:
             font=(self.FONT_FAMILY_TITLE, 8, "bold"),
             padx=8,
             pady=3,
-            cursor="size_all"
+            cursor="fleur"
         )
         badge.pack(side=tk.LEFT)
-        header.config(cursor="size_all")
+        header.config(cursor="fleur")
         self._enable_drag(header, badge, main_frame)
         self.window.attributes("-topmost", True)
 
