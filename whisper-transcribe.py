@@ -74,24 +74,61 @@ def send_to_server(file_path: str) -> bool:
     return False
 
 
+def _load_app_config(script_dir: Path) -> dict:
+    """Читает whisper-config.json относительно папки скрипта (работает с любого CWD)."""
+    cfg_path = script_dir / "whisper-config.json"
+    if not cfg_path.exists():
+        return {}
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def run_standalone(file_path: str) -> None:
     """Автономная транскрибация при выключенном диктовщике (с защитой от параллелизма)."""
     h_mutex = None
+    engine = None
     try:
         h_mutex = ctypes.windll.kernel32.CreateMutexW(None, True, STANDALONE_MUTEX_NAME)
         if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
             show_alert("Whisper-Type", "Другой процесс локальной транскрибации уже выполняется.", 0x30)
             sys.exit(0)
 
-        from faster_whisper import WhisperModel
+        script_dir = Path(__file__).resolve().parent
+        if str(script_dir) not in sys.path:
+            sys.path.insert(0, str(script_dir))
+
+        from asr_engines import load_engine_with_fallback
         from file_transcriber import transcribe_file
 
-        model = WhisperModel("large-v3-turbo", device="cuda", compute_type="float16")
-        res = transcribe_file(model=model, file_path=file_path, language="ru")
+        config = _load_app_config(script_dir)
+        error_log_path = script_dir / "whisper-error.log"
+
+        def _on_fallback(err: Exception) -> None:
+            show_alert(
+                "Whisper-Type",
+                f"Не удалось загрузить TinyASR ({err}). Используется запасной движок Whisper.",
+                0x30,
+            )
+
+        engine = load_engine_with_fallback(
+            config=config,
+            error_log_path=error_log_path,
+            on_fallback=_on_fallback,
+        )
+        res = transcribe_file(model=engine, file_path=file_path, language="ru")
         show_alert("Whisper-Type", f"Транскрибация завершена: {os.path.basename(file_path)}", 0x40)
     except Exception as e:
         show_alert("Whisper-Type Ошибка", f"Ошибка локальной транскрибации: {e}", 0x10)
     finally:
+        if engine is not None:
+            try:
+                engine.unload()
+            except Exception:
+                pass
         if h_mutex:
             ctypes.windll.kernel32.CloseHandle(h_mutex)
 

@@ -28,12 +28,16 @@ TIMEOUT = 2.0
 class FileTranscriptionServer:
     def __init__(
         self,
-        model_getter: Callable[[], Any],
+        model_getter: Optional[Callable[[], Any]] = None,
         model_lock: Optional[threading.Lock] = None,
         live_dictation_event: Optional[threading.Event] = None,
         on_notify: Optional[Callable[[str, str, str], None]] = None,
         host: str = HOST,
         port: int = DEFAULT_PORT,
+        acquire_model: Optional[Callable[[threading.Event], Any]] = None,
+        release_model: Optional[Callable[[], None]] = None,
+        engine_state_cond: Optional[threading.Condition] = None,
+        is_busy_getter: Optional[Callable[[], bool]] = None,
     ):
         self.model_getter = model_getter
         self.model_lock = model_lock or threading.Lock()
@@ -41,6 +45,12 @@ class FileTranscriptionServer:
         self.on_notify = on_notify
         self.host = host
         self.port = port
+        self._acquire_model = acquire_model
+        self._release_model = release_model
+        self._engine_state_cond = engine_state_cond
+        self._is_busy_getter = is_busy_getter
+        self._local_active_jobs = 0
+        self._local_jobs_lock = threading.Lock()
 
         self.task_queue: queue.Queue = queue.Queue()
         self.cancel_event = threading.Event()
@@ -48,6 +58,13 @@ class FileTranscriptionServer:
         self._listener_thread: Optional[threading.Thread] = None
         self._worker_thread: Optional[threading.Thread] = None
         self.is_running = False
+
+    def is_busy(self) -> bool:
+        """Возвращает True, если сейчас выполняется обработка файла."""
+        if self._is_busy_getter is not None:
+            return bool(self._is_busy_getter())
+        with self._local_jobs_lock:
+            return self._local_active_jobs > 0
 
     def start(self) -> None:
         """Запуск слушателя сокета и фонового воркера."""
@@ -78,6 +95,11 @@ class FileTranscriptionServer:
         """Graceful Shutdown: остановка сервера и прерывание воркера (D-06)."""
         self.is_running = False
         self.cancel_event.set()
+
+        # Немедленно пробуждаем воркер, ожидающий на Condition (D-02)
+        if self._engine_state_cond is not None:
+            with self._engine_state_cond:
+                self._engine_state_cond.notify_all()
 
         if self.server_sock:
             try:
@@ -155,25 +177,44 @@ class FileTranscriptionServer:
                 continue
 
             if task is None:
+                self.task_queue.task_done()
                 break
 
             file_path = task.get("file_path")
             file_name = os.path.basename(file_path)
-
-            # Ожидание загрузки модели
-            while not self.cancel_event.is_set():
-                model = self.model_getter()
-                if model is not None:
-                    break
-                time.sleep(0.5)
-
-            if self.cancel_event.is_set():
-                break
-
-            if self.on_notify:
-                self.on_notify("Whisper-Type", f"Начата транскрибация: {file_name}", "asterisk")
+            acquired_via_callback = False
+            acquired_local = False
 
             try:
+                if self._acquire_model is not None:
+                    model = self._acquire_model(self.cancel_event)
+                    if self.cancel_event.is_set():
+                        break
+                    if model is None:
+                        # Двойной сбой загрузки (D-06): не зависаем навечно
+                        err_msg = f"ASR-модель недоступна для обработки файла: {file_name}"
+                        logger.error(err_msg)
+                        if self.on_notify:
+                            self.on_notify("Whisper-Type Ошибка", err_msg, "hand")
+                        continue
+                    acquired_via_callback = True
+                else:
+                    # Legacy-режим ожидания модели через model_getter
+                    model = None
+                    while not self.cancel_event.is_set():
+                        model = self.model_getter() if self.model_getter else None
+                        if model is not None:
+                            break
+                        time.sleep(0.5)
+                    if self.cancel_event.is_set() or model is None:
+                        break
+                    with self._local_jobs_lock:
+                        self._local_active_jobs += 1
+                    acquired_local = True
+
+                if self.on_notify:
+                    self.on_notify("Whisper-Type", f"Начата транскрибация: {file_name}", "asterisk")
+
                 res = transcribe_file(
                     model=model,
                     file_path=file_path,
@@ -197,4 +238,9 @@ class FileTranscriptionServer:
                 if self.on_notify:
                     self.on_notify("Whisper-Type Ошибка", f"Ошибка обработки {file_name}: {err}", "hand")
             finally:
+                if acquired_via_callback and self._release_model is not None:
+                    self._release_model()
+                elif acquired_local:
+                    with self._local_jobs_lock:
+                        self._local_active_jobs = max(0, self._local_active_jobs - 1)
                 self.task_queue.task_done()

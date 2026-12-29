@@ -186,6 +186,16 @@ _recording_lock = threading.Lock()
 _is_draining = False
 _is_transcribing = False
 
+# Иерархия локов (D-01): _model_lock -> _engine_state_lock, _recording_lock -> _engine_state_lock.
+# Захват _model_lock <-> _recording_lock строго запрещён.
+_engine_state_lock = threading.Lock()
+_engine_state_cond = threading.Condition(_engine_state_lock)
+_is_switching_engine = True  # True до завершения первичной load_model()
+_active_file_jobs = 0
+configured_engine_name = asr_engines.DEFAULT_ENGINE_NAME  # Сохранённый выбор пользователя (D-08)
+active_engine_name: Optional[str] = None  # Фактически активный движок в памяти (или None при двойном сбое)
+_engine_error_message: Optional[str] = None
+
 
 VOICE_EDIT_HOTKEY = "ctrl+alt+f"
 
@@ -795,6 +805,9 @@ def load_config() -> dict:
     global calm_mode
     defaults = {
         "calm_mode": False,
+        "asr": {
+            "engine": asr_engines.DEFAULT_ENGINE_NAME,
+        },
         "smart_post_processing": {
             "enabled": True,
             "model": "qwen2.5-0.5b",
@@ -853,11 +866,148 @@ def load_config() -> dict:
         calm_mode = defaults["calm_mode"]
         return defaults
 
+def _append_error_log(text: str) -> None:
+    """Дописывает ошибку с таймстампом в whisper-error.log (режим append)."""
+    try:
+        log_path = os.path.join(os.path.dirname(__file__), "whisper-error.log")
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"\n[{timestamp}] {text}\n")
+    except Exception:
+        pass
+
+
+def _notify_user(title: str, msg: str, sound_type: str = "asterisk") -> None:
+    if tray_icon:
+        try:
+            tray_icon.notify(msg, title)
+        except Exception:
+            pass
+    try:
+        if sound_type == "hand":
+            winsound.MessageBeep(winsound.MB_ICONHAND)
+        else:
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+    except Exception:
+        pass
+
+
+def _engine_display_name(engine_name: Optional[str]) -> str:
+    if engine_name == "tinyasr":
+        return "TinyASR"
+    if engine_name == "whisper":
+        return "Whisper Turbo"
+    return "Ошибка модели"
+
+
+def _is_engine_ready_for_input() -> Tuple[bool, str]:
+    """Проверяет готовность ASR-движка под leaf-локом _engine_state_lock."""
+    with _engine_state_lock:
+        if _is_switching_engine:
+            return False, "Модель переключается, подождите секунду."
+        if model is None:
+            return False, "Модель недоступна. Проверьте whisper-error.log и выберите движок повторно."
+        return True, ""
+
+
+def _acquire_model_for_file_job(stop_event: threading.Event):
+    """Ожидает окончания переключения на Condition и атомарно регистрирует файловое задание (D-02)."""
+    global _active_file_jobs
+    with _engine_state_cond:
+        while not stop_event.is_set() and _is_switching_engine:
+            _engine_state_cond.wait()
+        if stop_event.is_set():
+            return None
+        if model is None or not getattr(model, "is_loaded", False):
+            return None
+        _active_file_jobs += 1
+        return model
+
+
+def _release_model_for_file_job() -> None:
+    """Снимает учёт файлового задания и будит ожидающих при нуле (D-02)."""
+    global _active_file_jobs
+    with _engine_state_cond:
+        _active_file_jobs = max(0, _active_file_jobs - 1)
+        if _active_file_jobs == 0:
+            _engine_state_cond.notify_all()
+
+
+def _is_file_job_busy() -> bool:
+    with _engine_state_lock:
+        return _active_file_jobs > 0
+
+
+def _refresh_engine_ui() -> None:
+    """Обновляет меню трея и открытый Dashboard в UI-потоке."""
+    update_tray_status_ready()
+    if overlay and getattr(overlay, "root", None) and getattr(overlay, "_dashboard_visible", False):
+        def _rebuild_dash():
+            try:
+                overlay._destroy_dashboard()
+                overlay._create_dashboard()
+            except Exception:
+                pass
+        try:
+            overlay.root.after(0, _rebuild_dash)
+        except Exception:
+            pass
+
+
+def _get_dashboard_engine_ui_state() -> dict:
+    """Вычисляет текст/цвета статуса и кликабельного btn_asr для Dashboard."""
+    with _engine_state_lock:
+        is_switching_ui = _is_switching_engine
+        has_model_ui = model is not None
+        active_eng_ui = active_engine_name
+
+    if recording:
+        dot_color, status_text = "#ef4444", "Запись..."
+    elif is_switching_ui and has_model_ui:
+        dot_color, status_text = "#f59e0b", "Переключение модели..."
+    elif is_switching_ui:
+        dot_color, status_text = "#71717a", "Загрузка моделей..."
+    elif not has_model_ui:
+        dot_color, status_text = "#ef4444", "Ошибка модели"
+    else:
+        dot_color, status_text = "#10b981", "Готов к работе"
+
+    if is_switching_ui:
+        asr_text = "● Переключение..." if has_model_ui else "● Загрузка..."
+        asr_fg, asr_bg, asr_hover = "#f59e0b", "#2b2110", "#3a2d15"
+        asr_target = None
+    elif not has_model_ui:
+        retry_target = configured_engine_name or asr_engines.DEFAULT_ENGINE_NAME
+        asr_text = f"● Ошибка (⇄ {_engine_display_name(retry_target)})"
+        asr_fg, asr_bg, asr_hover = "#ef4444", "#2e1215", "#421a1e"
+        asr_target = retry_target
+    elif active_eng_ui == "tinyasr":
+        asr_text = "● TinyASR (⇄ Whisper)"
+        asr_fg, asr_bg, asr_hover = "#22c55e", "#10281b", "#183e29"
+        asr_target = "whisper"
+    else:
+        asr_text = "● Whisper Turbo (⇄ TinyASR)"
+        asr_fg, asr_bg, asr_hover = "#00d2ff", "#0a273b", "#103a57"
+        asr_target = "tinyasr"
+
+    return {
+        "dot_color": dot_color,
+        "status_text": status_text,
+        "asr_text": asr_text,
+        "asr_fg": asr_fg,
+        "asr_bg": asr_bg,
+        "asr_hover": asr_hover,
+        "asr_target": asr_target,
+    }
+
+
 def save_config(updates: dict = None):
     """
     Неразрушающее сохранение настроек: объединяет обновления с текущим файлом,
     сохраняя все неизвестные и вложенные ключи (D-06).
     """
+    global calm_mode
+    current_calm = calm_mode
     cfg = load_config()
     if updates:
         for k, v in updates.items():
@@ -866,7 +1016,20 @@ def save_config(updates: dict = None):
             else:
                 cfg[k] = v
     else:
-        cfg["calm_mode"] = calm_mode
+        calm_mode = current_calm
+        cfg["calm_mode"] = current_calm
+    # Всегда сохраняем выбор пользователя (configured_engine_name), а не runtime fallback (D-08)
+    updates_asr_engine = (
+        isinstance(updates, dict)
+        and isinstance(updates.get("asr"), dict)
+        and "engine" in updates["asr"]
+    )
+    if not updates_asr_engine:
+        asr_section = cfg.get("asr")
+        if not isinstance(asr_section, dict):
+            asr_section = {}
+            cfg["asr"] = asr_section
+        asr_section["engine"] = configured_engine_name
     # Удаляем ключ engine, если он остался от старых версий (D-05)
     cfg.pop("engine", None)
     try:
@@ -875,18 +1038,60 @@ def save_config(updates: dict = None):
     except Exception:
         pass
 
+
 def update_tray_status_ready():
     """Tray-Status auf 'Bereit' aktualisieren."""
     if tray_icon:
         try:
             tray_icon.menu = build_tray_menu()
+            if hasattr(tray_icon, "update_menu"):
+                tray_icon.update_menu()
         except Exception:
             pass
-    update_tray("Bereit (D: Ctrl+Alt+D / F: Ctrl+Alt+F)", create_icon_idle())
+    with _engine_state_lock:
+        switching = _is_switching_engine
+        has_model = model is not None
+        active = active_engine_name
+    if switching:
+        update_tray("Переключение модели...", create_icon_loading())
+    elif not has_model:
+        update_tray("Ошибка модели - siehe whisper-error.log", create_icon_loading())
+    else:
+        eng_lbl = _engine_display_name(active)
+        update_tray(f"Bereit [{eng_lbl}] (D: Ctrl+Alt+D / F: Ctrl+Alt+F)", create_icon_idle())
+
+
+def _on_select_engine(target_engine: str):
+    def _handler(icon, item):
+        switch_engine(target_engine)
+    return _handler
+
+
+def _is_engine_active(target_engine: str) -> bool:
+    with _engine_state_lock:
+        return active_engine_name == target_engine and model is not None
+
+
+def _is_engine_switch_allowed() -> bool:
+    with _engine_state_lock:
+        return not _is_switching_engine
 
 
 def build_tray_menu():
     """Kontextmenue fuer das System-Tray-Icon."""
+    with _engine_state_lock:
+        switching = _is_switching_engine
+        active = active_engine_name
+        has_model = model is not None
+    if switching:
+        stt_label = "STT: Переключение..."
+    elif not has_model:
+        stt_label = "STT: Ошибка модели"
+    elif active == "tinyasr":
+        stt_label = "STT: TinyASR (en-ru-uk)"
+    else:
+        stt_label = "STT: Whisper large-v3-turbo"
+
     return pystray.Menu(
         pystray.MenuItem("Панель управления (Dashboard)", on_activate, default=True),
         pystray.Menu.SEPARATOR,
@@ -894,13 +1099,209 @@ def build_tray_menu():
         pystray.MenuItem("Voice Edit: Ctrl+Alt+F (Фиолетовый)", lambda icon, item: None, enabled=False),
         pystray.MenuItem("AI Lookup: Ctrl+Alt+T (Циан)", lambda icon, item: None, enabled=False),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("STT: Whisper large-v3-turbo", lambda icon, item: None, enabled=False),
+        pystray.MenuItem(stt_label, lambda icon, item: None, enabled=False),
+        pystray.MenuItem(
+            "Движок: TinyASR (быстрый)",
+            _on_select_engine("tinyasr"),
+            checked=lambda item: _is_engine_active("tinyasr"),
+            radio=True,
+            enabled=lambda item: _is_engine_switch_allowed(),
+        ),
+        pystray.MenuItem(
+            "Движок: Whisper Turbo",
+            _on_select_engine("whisper"),
+            checked=lambda item: _is_engine_active("whisper"),
+            radio=True,
+            enabled=lambda item: _is_engine_switch_allowed(),
+        ),
         pystray.MenuItem("SLM: Qwen 2.5 (Voice Edit)", lambda icon, item: None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Спокойный режим (Calm Mode)", on_toggle_calm, checked=lambda item: calm_mode),
         pystray.MenuItem("Перезапустить", on_restart),
         pystray.MenuItem("Выход", on_quit),
     )
+
+
+def switch_engine(target: str, async_mode: bool = True) -> bool:
+    """
+    Переключает активный ASR-движок на лету без перезапуска.
+    Соблюдает ациклический DAG: _recording_lock -> _engine_state_lock,
+    далее вне _recording_lock работает под _model_lock -> _engine_state_lock.
+    """
+    global model, active_engine_name, configured_engine_name, _is_switching_engine, _engine_error_message
+    target = str(target).strip().lower()
+    if target not in asr_engines.SUPPORTED_ENGINES:
+        return False
+
+    with _recording_lock:
+        with _engine_state_cond:
+            if recording or _is_draining or _is_transcribing:
+                busy = True
+                busy_msg = "Дождитесь окончания диктовки перед сменой модели."
+            elif _active_file_jobs > 0:
+                busy = True
+                busy_msg = "Дождитесь окончания расшифровки файла перед сменой модели."
+            elif _is_switching_engine:
+                busy = True
+                busy_msg = "Модель уже переключается, подождите."
+            else:
+                busy = False
+                busy_msg = ""
+
+            if not busy:
+                if target == active_engine_name and model is not None:
+                    if configured_engine_name != target:
+                        configured_engine_name = target
+                        pin_choice = True
+                    else:
+                        return True
+                else:
+                    pin_choice = False
+                    old_engine = model
+                    prev_engine_name = active_engine_name
+                    _is_switching_engine = True
+                    _engine_error_message = None
+
+    if busy:
+        _notify_user("Whisper-Type", busy_msg, "asterisk")
+        return False
+
+    if pin_choice:
+        save_config()
+        _refresh_engine_ui()
+        _notify_user(
+            "Whisper-Type",
+            f"Выбор модели сохранён: {_engine_display_name(target)}",
+            "asterisk",
+        )
+        return True
+
+    def _perform_switch() -> bool:
+        import traceback
+        global model, active_engine_name, configured_engine_name, _is_switching_engine, _engine_error_message
+        cfg = load_config()
+        asr_cfg = asr_engines.resolve_asr_config(cfg)
+        switched_ok = False
+
+        try:
+            # Pre-flight проверка файлов TinyASR ДО выгрузки рабочей модели Whisper
+            if target == "tinyasr":
+                try:
+                    asr_engines.TinyAsrEngine.validate_artifacts(asr_cfg["tinyasr_dir"])
+                except Exception as pre_err:
+                    _append_error_log(f"[SWITCH-PREFLIGHT-ERROR] TinyASR недоступен: {pre_err}")
+                    _notify_user(
+                        "Whisper-Type",
+                        f"Не удалось переключиться на TinyASR: {pre_err}",
+                        "hand",
+                    )
+                    return False
+
+            # Выгрузка и загрузка строго под _model_lock (вне _recording_lock)
+            with _model_lock:
+                with _engine_state_cond:
+                    model = None
+                    active_engine_name = None
+
+                if old_engine is not None:
+                    try:
+                        old_engine.unload()
+                    except Exception as unl_err:
+                        _append_error_log(f"[SWITCH-UNLOAD-WARN] Ошибка выгрузки {prev_engine_name}: {unl_err}")
+
+                new_engine = asr_engines.create_engine(
+                    config=cfg,
+                    engine_name=target,
+                    model_size=MODEL_SIZE,
+                    device="cuda",
+                    compute_type="int8_float16",
+                )
+                try:
+                    new_engine.load()
+                    with _engine_state_cond:
+                        model = new_engine
+                        active_engine_name = target
+                        configured_engine_name = target
+                        _engine_error_message = None
+                    append_to_history(f"[SWITCH] Активный движок изменён на {target.upper()}")
+                    switched_ok = True
+                except Exception as load_err:
+                    try:
+                        new_engine.unload()
+                    except Exception:
+                        pass
+                    _append_error_log(
+                        f"[SWITCH-ERROR] Сбой загрузки движка '{target}': {load_err}\n{traceback.format_exc()}"
+                    )
+                    # configured_engine_name НЕ перезаписываем сломанным target (D-08)
+                    if prev_engine_name is not None:
+                        rollback_engine = asr_engines.create_engine(
+                            config=cfg,
+                            engine_name=prev_engine_name,
+                            model_size=MODEL_SIZE,
+                            device="cuda",
+                            compute_type="int8_float16",
+                        )
+                        try:
+                            rollback_engine.load()
+                            with _engine_state_cond:
+                                model = rollback_engine
+                                active_engine_name = prev_engine_name
+                                _engine_error_message = None
+                            _notify_user(
+                                "Whisper-Type",
+                                f"Не удалось загрузить {_engine_display_name(target)}. Возврат на {_engine_display_name(prev_engine_name)}.",
+                                "hand",
+                            )
+                        except Exception as rb_err:
+                            try:
+                                rollback_engine.unload()
+                            except Exception:
+                                pass
+                            # Двойной сбой отката (D-06): честный статус ошибки, модель = None
+                            with _engine_state_cond:
+                                model = None
+                                active_engine_name = None
+                                _engine_error_message = f"Двойной сбой: {load_err}; откат: {rb_err}"
+                            _append_error_log(
+                                f"[SWITCH-DOUBLE-FAULT] Не удалось откатиться на '{prev_engine_name}': {rb_err}\n{traceback.format_exc()}"
+                            )
+                            _notify_user(
+                                "Whisper-Type Ошибка",
+                                "Критическая ошибка: не удалось загрузить ни выбранную, ни предыдущую модель. Проверьте whisper-error.log.",
+                                "hand",
+                            )
+                    else:
+                        with _engine_state_cond:
+                            model = None
+                            active_engine_name = None
+                            _engine_error_message = str(load_err)
+                        _notify_user(
+                            "Whisper-Type Ошибка",
+                            f"Не удалось загрузить {_engine_display_name(target)}: {load_err}",
+                            "hand",
+                        )
+
+            # Сохраняем конфиг строго вне всех локов и только после успеха
+            if switched_ok:
+                save_config()
+                _notify_user(
+                    "Whisper-Type",
+                    f"Активная модель: {_engine_display_name(target)}",
+                    "asterisk",
+                )
+            return switched_ok
+        finally:
+            with _engine_state_cond:
+                _is_switching_engine = False
+                _engine_state_cond.notify_all()
+            _refresh_engine_ui()
+
+    _refresh_engine_ui()
+    if async_mode:
+        threading.Thread(target=_perform_switch, daemon=True).start()
+        return True
+    return _perform_switch()
 
 def ensure_autostart():
     """Registry Run-Key erstellen/aktualisieren + alte .lnk aufraeumen."""
@@ -1289,12 +1690,8 @@ class RecordingOverlay:
         dot_cv = tk.Canvas(status_f, width=10, height=10, bg=BG, highlightthickness=0)
         dot_cv.pack(side="left", padx=(0, 7), pady=3)
 
-        if recording:
-            dot_color, status_text = "#ef4444", "Запись..."
-        elif model is not None:
-            dot_color, status_text = GREEN, "Готов к работе"
-        else:
-            dot_color, status_text = "#71717a", "Загрузка моделей..."
+        eng_ui = _get_dashboard_engine_ui_state()
+        dot_color, status_text = eng_ui["dot_color"], eng_ui["status_text"]
 
         dot_cv.create_oval(1, 1, 9, 9, fill=dot_color, outline=dot_color)
 
@@ -1443,9 +1840,21 @@ class RecordingOverlay:
         eng_btns = tk.Frame(main, bg=BG)
         eng_btns.pack(fill="x", pady=(0, 10))
 
-        btn_asr = tk.Label(eng_btns, text="● Whisper Turbo", font=("Segoe UI", 8, "bold"),
-                           fg="#22c55e", bg="#10281b", padx=6, pady=5)
+        btn_asr = tk.Label(
+            eng_btns,
+            text=eng_ui["asr_text"],
+            font=("Segoe UI", 8, "bold"),
+            fg=eng_ui["asr_fg"],
+            bg=eng_ui["asr_bg"],
+            padx=6,
+            pady=5,
+            cursor="hand2" if eng_ui["asr_target"] else "arrow",
+        )
         btn_asr.pack(side="left", expand=True, fill="x", padx=(0, 3))
+        if eng_ui["asr_target"]:
+            btn_asr.bind("<Button-1>", lambda e, tgt=eng_ui["asr_target"]: switch_engine(tgt))
+            btn_asr.bind("<Enter>", lambda e, b=btn_asr, h=eng_ui["asr_hover"]: b.configure(bg=h))
+            btn_asr.bind("<Leave>", lambda e, b=btn_asr, c=eng_ui["asr_bg"]: b.configure(bg=c))
 
         curr_cfg = load_config()
         curr_model = curr_cfg.get("smart_post_processing", {}).get("model", "qwen2.5-1.5b")
@@ -1567,15 +1976,46 @@ class RecordingOverlay:
 
 
 def load_model():
-    """ASR-Modell und SmartPostProcessor последовательно при старте загрузить (D-02)."""
-    global model, post_processor
+    """ASR-Modell und SmartPostProcessor последовательно при старте загрузить (D-02, D-04, D-06)."""
+    global model, post_processor, active_engine_name, configured_engine_name, _is_switching_engine, _engine_error_message
     import traceback
+
+    with _engine_state_cond:
+        _is_switching_engine = True
+        model = None
+        active_engine_name = None
+        _engine_error_message = None
+
+    error_log_path = os.path.join(os.path.dirname(__file__), "whisper-error.log")
+    cfg = load_config()
+    configured_engine_name = asr_engines.resolve_asr_config(cfg)["engine"]
+
+    def _on_fallback(err: Exception) -> None:
+        _notify_user(
+            "Whisper-Type",
+            f"Не удалось загрузить TinyASR ({err}). Запущен запасной движок Whisper.",
+            "hand",
+        )
+
     try:
         t0 = time.time()
-        model = asr_engines.WhisperEngine(model_size=MODEL_SIZE, device="cuda", compute_type="int8_float16")
-        model.load()
+        with _model_lock:
+            loaded_engine = asr_engines.load_engine_with_fallback(
+                config=cfg,
+                error_log_path=error_log_path,
+                on_fallback=_on_fallback,
+                model_size=MODEL_SIZE,
+                device="cuda",
+                compute_type="int8_float16",
+            )
+            with _engine_state_cond:
+                model = loaded_engine
+                active_engine_name = loaded_engine.name
+                _engine_error_message = None
+
         load_time = time.time() - t0
-        append_to_history(f"[STARTUP] Движок WHISPER geladen in {load_time:.1f}s")
+        eng_tag = loaded_engine.name.upper()
+        append_to_history(f"[STARTUP] Движок {eng_tag} geladen in {load_time:.1f}s")
 
         # Сброс кэша PyTorch перед инициализацией LLM
         try:
@@ -1592,13 +2032,23 @@ def load_model():
             post_processor.initialize()
             append_to_history(f"[STARTUP] SmartPostProcessor готов за {time.time() - t_llm_init:.1f}s")
 
-        update_tray_status_ready()
         play_ready_sound()
-    except Exception:
-        log_path = os.path.join(os.path.dirname(__file__), "whisper-error.log")
-        with open(log_path, "w", encoding="utf-8") as f:
-            f.write(traceback.format_exc())
-        update_tray("FEHLER - siehe whisper-error.log", create_icon_loading())
+    except Exception as err:
+        with _engine_state_cond:
+            model = None
+            active_engine_name = None
+            _engine_error_message = str(err)
+        _append_error_log(f"[STARTUP-ERROR] Критический сбой загрузки ASR:\n{traceback.format_exc()}")
+        _notify_user(
+            "Whisper-Type Ошибка",
+            "Не удалось загрузить ни основную, ни запасную модель распознавания. Проверьте whisper-error.log.",
+            "hand",
+        )
+    finally:
+        with _engine_state_cond:
+            _is_switching_engine = False
+            _engine_state_cond.notify_all()
+        _refresh_engine_ui()
 
 def apply_tail_fade_and_padding(
     audio_raw: np.ndarray,
@@ -1635,53 +2085,72 @@ def audio_callback(indata, frames, time_info, status):
         audio_level = min(1.0, np.sqrt(np.mean(indata**2)) * 5.0)
 
 
-def start_recording(play_sound: bool = True):
-    """Aufnahme starten."""
+def start_recording(play_sound: bool = True) -> bool:
+    """Aufnahme starten. Возвращает False при недоступности/переключении модели или ошибке аудиопотока."""
     global recording, audio_chunks, audio_overflow_count, stream, target_window
+    reject_msg = ""
     with _recording_lock:
-        if recording or _is_draining or _is_transcribing:
-            return
+        with _engine_state_lock:
+            if _is_switching_engine:
+                reject_msg = "Модель переключается, подождите секунду."
+            elif model is None:
+                reject_msg = "Модель недоступна. Проверьте whisper-error.log."
+        if not reject_msg:
+            if recording or _is_draining or _is_transcribing:
+                return False
 
-        target_window = user32.GetForegroundWindow()
-        _live_dictation_active.set()
+            target_window = user32.GetForegroundWindow()
+            _live_dictation_active.set()
 
-        # Sound VOR der Aufnahme (damit der Beep nicht mitaufgenommen wird)
-        if play_sound:
-            play_start_sound()
+            # Sound VOR der Aufnahme (damit der Beep nicht mitaufgenommen wird)
+            if play_sound:
+                play_start_sound()
 
-        audio_chunks = []
-        audio_overflow_count = 0
-        recording = True
+            audio_chunks = []
+            audio_overflow_count = 0
+            recording = True
 
-        try:
-            stream = sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=1,
-                dtype="float32",
-                callback=audio_callback,
-                blocksize=512,
-                latency="low",
-            )
-        except (sd.PortAudioError, Exception) as e:
             try:
-                from datetime import datetime
-                log_path = os.path.join(os.path.dirname(__file__), "whisper-history.log")
-                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                with open(log_path, "a", encoding="utf-8") as f:
-                    f.write(f"[{timestamp}] Low latency audio init failed ({e}), falling back to default latency.\n")
-            except Exception:
-                pass
-            stream = sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=1,
-                dtype="float32",
-                callback=audio_callback,
-                blocksize=1024,
-                latency=None,
-            )
-        stream.start()
+                try:
+                    stream = sd.InputStream(
+                        samplerate=SAMPLE_RATE,
+                        channels=1,
+                        dtype="float32",
+                        callback=audio_callback,
+                        blocksize=512,
+                        latency="low",
+                    )
+                except (sd.PortAudioError, Exception) as e:
+                    try:
+                        from datetime import datetime
+                        log_path = os.path.join(os.path.dirname(__file__), "whisper-history.log")
+                        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        with open(log_path, "a", encoding="utf-8") as f:
+                            f.write(f"[{timestamp}] Low latency audio init failed ({e}), falling back to default latency.\n")
+                    except Exception:
+                        pass
+                    stream = sd.InputStream(
+                        samplerate=SAMPLE_RATE,
+                        channels=1,
+                        dtype="float32",
+                        callback=audio_callback,
+                        blocksize=1024,
+                        latency=None,
+                    )
+                stream.start()
+            except Exception as stream_err:
+                recording = False
+                stream = None
+                _live_dictation_active.clear()
+                append_to_history(f"[FEHLER] Не удалось открыть аудиопоток: {stream_err}")
+                return False
+
+    if reject_msg:
+        _notify_user("Whisper-Type", reject_msg, "asterisk")
+        return False
 
     update_tray("Aufnahme...", create_icon_recording())
+    return True
 
 
 def stop_recording_and_transcribe():
@@ -1768,12 +2237,27 @@ def stop_recording_and_transcribe():
                 except Exception:
                     pass
 
+        model_missing = False
         with _model_lock:
-            text = model.transcribe(
-                audio,
-                duration,
-                context,
-            )
+            with _engine_state_lock:
+                current_model = model
+                current_eng_name = active_engine_name
+            if current_model is None:
+                model_missing = True
+            else:
+                raw_name = getattr(current_model, "name", None)
+                if not isinstance(raw_name, str) or not raw_name.strip():
+                    raw_name = current_eng_name or "whisper"
+                eng_tag = raw_name.strip().upper()
+                text = current_model.transcribe(
+                    audio,
+                    duration,
+                    context,
+                )
+        if model_missing:
+            append_to_history("[FEHLER] Модель недоступна для транскрибации.")
+            _notify_user("Whisper-Type Ошибка", "Модель недоступна. Проверьте whisper-error.log.", "hand")
+            return
         t_transcribe = time.time() - t_start
 
         # Семантическая постобработка через SmartPostProcessor (D-01..D-05)
@@ -1792,7 +2276,6 @@ def stop_recording_and_transcribe():
 
         # Performance-Log
         ratio = duration / t_transcribe if t_transcribe > 0 else 0
-        eng_tag = "WHISPER"
         append_to_history(f"[PERF-{eng_tag}] {duration:.1f}s Audio в†’ {t_transcribe:.1f}s Transkription ({ratio:.1f}x Echtzeit)")
 
         if _current_mode == DictationMode.AI_LOOKUP and _active_ai_lookup_context:
@@ -1898,6 +2381,7 @@ def stop_recording_and_transcribe():
         _live_dictation_active.clear()
         _current_mode = DictationMode.IDLE
         _active_voice_edit_context = None
+        _active_ai_lookup_context = None
 
     update_tray_status_ready()
 
@@ -1911,9 +2395,35 @@ def handle_voice_edit_hotkey():
 def handle_ai_lookup_hotkey():
     threading.Thread(target=_toggle_ai_lookup_worker, daemon=True).start()
 
+def _reset_pending_mode_start(
+    prev_mode: DictationMode,
+    prev_ve_ctx: Optional[VoiceEditContext],
+    prev_ai_ctx: Optional[AILookupContext],
+    prev_color: Optional[str],
+) -> None:
+    """Откатывает режим, контекст и цвет оверлея при отказе start_recording() (D-03)."""
+    global _current_mode, _active_voice_edit_context, _active_ai_lookup_context
+    _current_mode = prev_mode
+    _active_voice_edit_context = prev_ve_ctx
+    _active_ai_lookup_context = prev_ai_ctx
+    if overlay and prev_color is not None:
+        overlay.set_theme_color(prev_color)
+
+
+def _check_engine_ready_before_capture() -> bool:
+    """Единый pre-check готовности движка ДО capture_selected_text(cfg) (D-03)."""
+    ready, msg = _is_engine_ready_for_input()
+    if not ready:
+        _notify_user("Whisper-Type", msg, "asterisk")
+        return False
+    return True
+
+
 def _toggle_ai_lookup_worker():
     global _current_mode, _active_ai_lookup_context, _ai_lookup_session_counter
     if not recording:
+        if not _check_engine_ready_before_capture():
+            return
         if not can_activate_mode(DictationMode.AI_LOOKUP):
             try:
                 winsound.Beep(200, 150)
@@ -1925,6 +2435,10 @@ def _toggle_ai_lookup_worker():
         ctx = capture_selected_text(cfg)
         if not ctx:
             return
+        prev_mode = _current_mode
+        prev_ve_ctx = _active_voice_edit_context
+        prev_ai_ctx = _active_ai_lookup_context
+        prev_color = getattr(overlay, "_theme_color", "#00ff66") if overlay else None
         _ai_lookup_session_counter += 1
         lookup_ctx = AILookupContext(
             session_id=_ai_lookup_session_counter,
@@ -1944,7 +2458,8 @@ def _toggle_ai_lookup_worker():
         if overlay:
             overlay.set_theme_color(cfg.get("ai_lookup", {}).get("overlay_color", "#00d2ff"))
         play_ai_lookup_start_sound()
-        start_recording(play_sound=False)
+        if not start_recording(play_sound=False):
+            _reset_pending_mode_start(prev_mode, prev_ve_ctx, prev_ai_ctx, prev_color)
     else:
         if _current_mode == DictationMode.AI_LOOKUP:
             stop_recording_and_transcribe()
@@ -1957,26 +2472,40 @@ def _toggle_ai_lookup_worker():
 def _toggle_dictation_worker():
     global _current_mode
     if not recording:
+        if not _check_engine_ready_before_capture():
+            return
+        prev_mode = _current_mode
+        prev_ve_ctx = _active_voice_edit_context
+        prev_ai_ctx = _active_ai_lookup_context
+        prev_color = getattr(overlay, "_theme_color", "#00ff66") if overlay else None
         _current_mode = DictationMode.DICTATION
         if overlay:
             overlay.set_theme_color("#00ff66")
-        start_recording()
+        if not start_recording():
+            _reset_pending_mode_start(prev_mode, prev_ve_ctx, prev_ai_ctx, prev_color)
     else:
         stop_recording_and_transcribe()
 
 def _toggle_voice_edit_worker():
     global _current_mode, _active_voice_edit_context
     if not recording:
+        if not _check_engine_ready_before_capture():
+            return
         cfg = load_config()
         ctx = capture_selected_text(cfg)
         if not ctx:
             return  # Ничего не выделено, сигнал Low Beep уже прозвучал
+        prev_mode = _current_mode
+        prev_ve_ctx = _active_voice_edit_context
+        prev_ai_ctx = _active_ai_lookup_context
+        prev_color = getattr(overlay, "_theme_color", "#00ff66") if overlay else None
         _active_voice_edit_context = ctx
         _current_mode = DictationMode.VOICE_EDIT
         if overlay:
             overlay.set_theme_color(cfg.get("voice_edit", {}).get("overlay_color", "#8b5cf6"))
         play_voice_edit_start_sound()
-        start_recording(play_sound=False)
+        if not start_recording(play_sound=False):
+            _reset_pending_mode_start(prev_mode, prev_ve_ctx, prev_ai_ctx, prev_color)
     else:
         stop_recording_and_transcribe()
 
@@ -2073,6 +2602,8 @@ def main():
 
     # Config laden (calm_mode, smart_post_processing etc.)
     config = load_config()
+    global configured_engine_name
+    configured_engine_name = asr_engines.resolve_asr_config(config)["engine"]
 
     # SmartPostProcessor РёРЅСЃС‚Р°РЅС†РёСЂРѕРІР°РЅРёРµ (D-01..D-08)
     try:
@@ -2133,7 +2664,11 @@ def main():
         model_getter=lambda: model if (model and model.is_loaded) else None,
         model_lock=_model_lock,
         live_dictation_event=_live_dictation_active,
-        on_notify=_notify_tray
+        on_notify=_notify_tray,
+        acquire_model=_acquire_model_for_file_job,
+        release_model=_release_model_for_file_job,
+        engine_state_cond=_engine_state_cond,
+        is_busy_getter=_is_file_job_busy,
     )
     _file_server.start()
 
