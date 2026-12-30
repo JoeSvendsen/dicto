@@ -1,0 +1,479 @@
+"""Точка сборки (composition root) и жизненный цикл приложения Dicto."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+
+from dicto.asr.manager import EngineManager
+from dicto.audio.capture import apply_tail_fade_and_padding, compute_rms_level
+from dicto.config import load_config, save_config
+from dicto.constants import (
+    APP_NAME,
+    APP_VERSION,
+    IPC_HOST,
+    IPC_PORT,
+    LOG_FILENAME,
+    SHUTDOWN_TIMEOUT_SEC,
+    SINGLE_INSTANCE_MUTEX_NAME,
+)
+from dicto.hardware import detect_hardware, resolve_slm_gpu_layers, resolve_whisper_device
+from dicto.logging_setup import append_history_log, setup_logging
+from dicto.modes import (
+    complete_ai_lookup,
+    complete_dictation,
+    complete_voice_edit,
+    start_ai_lookup,
+    start_dictation,
+    start_voice_edit,
+)
+from dicto.platform import PlatformAdapter, SoundCue, get_platform
+from dicto.postprocess import create_post_processor, filter_hallucinations
+from dicto.state import AppState, DictationMode
+from dicto.transcribe.ipc_server import FileTranscriptionServer
+from dicto.ui.dashboard import DashboardWindow
+from dicto.ui.floating_card import FloatingCardWindow
+from dicto.ui.overlay import RecordingOverlay
+from dicto.ui.tray import build_tray_menu, create_status_icon
+
+logger = logging.getLogger("dicto.app")
+
+
+class DictoApp:
+    """Главный контроллер Dicto с чистым запуском и корректным shutdown без os._exit."""
+
+    def __init__(
+        self,
+        *,
+        app_dir: Optional[Path] = None,
+        data_dir: Optional[Path] = None,
+        config_path: Optional[Path] = None,
+        platform: Optional[PlatformAdapter] = None,
+    ):
+        self.app_dir = Path(app_dir) if app_dir is not None else Path(__file__).resolve().parent.parent
+        self.platform = platform if platform is not None else get_platform()
+        self.data_dir = Path(data_dir) if data_dir is not None else self.platform.get_app_data_dir(self.app_dir)
+        self.config_path = config_path
+        self.config = load_config(self.data_dir, explicit_path=config_path)
+
+        self.state = AppState()
+        self.engine_manager = EngineManager(self.state, platform=self.platform)
+        self.post_processor = create_post_processor(self.config)
+        self.state.post_processor = self.post_processor
+
+        self.ipc_server: Optional[FileTranscriptionServer] = None
+        self.single_instance_guard: Any = None
+        self.tray_icon: Any = None
+        self.overlay: Any = None
+        self.floating_card: Optional[FloatingCardWindow] = None
+        self._audio_stream: Any = None
+        self._audio_lock = threading.Lock()
+        self._audio_chunks: list[np.ndarray] = []
+        self._audio_level: float = 0.0
+        self._bg_threads: list[threading.Thread] = []
+        self._shutdown_lock = threading.Lock()
+        self._shut_down = False
+
+    def _register_nvidia_dll_dirs(self) -> None:
+        # В Windows venv sys.prefix указывает на корень venv (venv\Lib\site-packages\nvidia),
+        # тогда как Path(sys.executable).parent указывает на venv\Scripts
+        candidates = [
+            Path(sys.prefix) / "Lib" / "site-packages" / "nvidia",
+            Path(sys.executable).resolve().parent / "Lib" / "site-packages" / "nvidia",
+        ]
+        dirs: list[Path] = []
+        for base in candidates:
+            dirs.append(base / "cublas" / "bin")
+            dirs.append(base / "cudnn" / "bin")
+        self.platform.register_runtime_library_dirs(dirs)
+
+    def _schedule_ui(self, fn) -> None:
+        root = getattr(self.overlay, "root", None) if self.overlay is not None else None
+        if root is not None:
+            try:
+                root.after(0, fn)
+                return
+            except Exception as exc:
+                logger.debug("UI dispatch skipped: %s", exc)
+        # Безопасный fallback в headless/test окружении
+        try:
+            fn()
+        except Exception as exc:
+            logger.debug("UI fallback skipped: %s", exc)
+
+    def _ensure_floating_card(self) -> Optional[FloatingCardWindow]:
+        if self.floating_card is not None:
+            return self.floating_card
+        root = getattr(self.overlay, "root", None) if self.overlay is not None else None
+        if root is None:
+            return None
+        ai_cfg = self.config.get("post_processor", {}).get("ai_lookup", {})
+        self.floating_card = FloatingCardWindow(root, config=ai_cfg, platform=self.platform)
+        return self.floating_card
+
+    def _prune_bg_threads(self) -> None:
+        self._bg_threads = [t for t in self._bg_threads if t.is_alive()]
+
+    def _notify(self, title: str, msg: str, level: str = "info") -> None:
+        logger.info("[%s/%s] %s", title, level, msg)
+        if self.tray_icon is not None and hasattr(self.tray_icon, "notify"):
+            try:
+                self.tray_icon.notify(msg[:250], title[:60])
+            except Exception:
+                pass
+
+    def _transcribe_current_audio(self) -> tuple[str, float]:
+        with self._audio_lock:
+            chunks = list(self._audio_chunks)
+            self._audio_chunks.clear()
+        if not chunks:
+            return "", 0.0
+        sample_rate = int(self.config.get("audio", {}).get("sample_rate", 16000))
+        audio_raw = np.concatenate(chunks, axis=0).astype(np.float32).reshape(-1)
+        duration = float(len(audio_raw)) / float(sample_rate)
+        if duration < 0.3:
+            return "", duration
+        padded = apply_tail_fade_and_padding(audio_raw, sample_rate=sample_rate)
+        hallucinations = self.config.get("text_rules", {}).get("hallucination_phrases")
+        whisper_cfg = self.config.get("whisper", {})
+        context = {
+            "initial_prompt": whisper_cfg.get("initial_prompt", ""),
+            "language": whisper_cfg.get("language", "ru"),
+            "filter_hallucinations": lambda segs: filter_hallucinations(segs, phrases=hallucinations),
+        }
+        with self.state.model_lock:
+            model = self.state.model
+            if model is None:
+                return "", duration
+            text = model.transcribe(padded, duration=duration, context=context)
+        return (text or "").strip(), duration
+
+    def _audio_callback(self, indata, _frames, _time_info, _status) -> None:
+        if self.state.recording:
+            arr = indata.copy()
+            with self._audio_lock:
+                self._audio_chunks.append(arr)
+            self._audio_level = compute_rms_level(arr)
+
+    def _start_audio_stream(self) -> bool:
+        try:
+            import sounddevice as sd
+
+            sr = int(self.config.get("audio", {}).get("sample_rate", 16000))
+            with self._audio_lock:
+                self._audio_chunks.clear()
+            self._audio_stream = sd.InputStream(
+                samplerate=sr,
+                channels=1,
+                dtype="float32",
+                callback=self._audio_callback,
+            )
+            self._audio_stream.start()
+            return True
+        except Exception as exc:
+            logger.error("Не удалось открыть микрофон: %s", exc)
+            self.platform.play_cue(SoundCue.ERROR)
+            return False
+
+    def _stop_audio_stream(self) -> None:
+        stream = self._audio_stream
+        self._audio_stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception as exc:
+                logger.debug("Ошибка остановки аудиопотока: %s", exc)
+
+    def _on_hotkey_dictation(self) -> None:
+        if self.state.recording and self.state.current_mode == DictationMode.DICTATION:
+            self._stop_and_dispatch()
+        elif start_dictation(self.state, self.platform):
+            if not self._start_audio_stream():
+                self.state.finish_mode(DictationMode.DICTATION)
+
+    def _on_hotkey_voice_edit(self) -> None:
+        if self.state.recording and self.state.current_mode == DictationMode.VOICE_EDIT:
+            self._stop_and_dispatch()
+        elif start_voice_edit(self.state, self.platform, config=self.config, on_notify=self._notify):
+            if not self._start_audio_stream():
+                self.state.finish_mode(DictationMode.VOICE_EDIT)
+
+    def _on_hotkey_ai_lookup(self) -> None:
+        if self.state.recording and self.state.current_mode == DictationMode.AI_LOOKUP:
+            self._stop_and_dispatch()
+        elif start_ai_lookup(self.state, self.platform, config=self.config, on_notify=self._notify):
+            if not self._start_audio_stream():
+                self.state.finish_mode(DictationMode.AI_LOOKUP)
+                return
+            with self.state.recording_lock:
+                ctx = self.state.active_ai_lookup_context
+            if ctx is not None:
+                def _show_loader() -> None:
+                    card = self._ensure_floating_card()
+                    if card is not None:
+                        card.show_loading(ctx.session_id, ctx.cursor_x, ctx.cursor_y, ctx.work_area, context=ctx)
+                self._schedule_ui(_show_loader)
+
+    def _stop_and_dispatch(self) -> None:
+        with self.state.recording_lock:
+            mode = self.state.current_mode
+            lookup_ctx = self.state.active_ai_lookup_context if mode == DictationMode.AI_LOOKUP else None
+            self.state.recording = False
+            self.state.is_draining = True
+        self._stop_audio_stream()
+        self.platform.play_cue(SoundCue.RECORD_STOP)
+
+        def _worker() -> None:
+            try:
+                raw_text, dur = self._transcribe_current_audio()
+                on_hist = lambda txt, d, tag: append_history_log(self.data_dir, txt, d, tag)
+                if mode == DictationMode.DICTATION:
+                    complete_dictation(raw_text, self.state, self.platform, config=self.config, on_history=on_hist, duration=dur)
+                elif mode == DictationMode.VOICE_EDIT:
+                    complete_voice_edit(raw_text, self.state, self.platform, on_history=on_hist, duration=dur)
+                elif mode == DictationMode.AI_LOOKUP:
+                    default_act = self.config.get("post_processor", {}).get("ai_lookup", {}).get("default_action", "Переведи на русский язык")
+                    result = complete_ai_lookup(raw_text, self.state, self.platform, default_action=default_act, on_history=on_hist, duration=dur)
+                    if lookup_ctx is not None:
+                        def _show_result() -> None:
+                            card = self._ensure_floating_card()
+                            if card is None:
+                                return
+                            if result:
+                                card.show_content(lookup_ctx.session_id, "✦ AI АНАЛИЗ", result)
+                            else:
+                                card.show_error(lookup_ctx.session_id, "Не удалось получить ответ от языковой модели.")
+                        self._schedule_ui(_show_result)
+            except Exception as exc:
+                logger.error("Ошибка выполнения режима %s: %s", mode, exc, exc_info=True)
+                self.platform.play_cue(SoundCue.ERROR)
+                if lookup_ctx is not None:
+                    err_text = str(exc)
+                    def _show_err() -> None:
+                        card = self._ensure_floating_card()
+                        if card is not None:
+                            card.show_error(lookup_ctx.session_id, f"Ошибка обработки: {err_text}")
+                    self._schedule_ui(_show_err)
+            finally:
+                self.state.finish_mode(mode)
+
+        self._prune_bg_threads()
+        t = threading.Thread(target=_worker, daemon=True, name="dicto-mode-worker")
+        self._bg_threads.append(t)
+        t.start()
+
+    def _on_select_engine(self, engine_name: str) -> None:
+        def _switch() -> None:
+            ok = self.engine_manager.switch_engine(engine_name, self.config)
+            if ok:
+                self.config["engine"] = engine_name
+                save_config(self.data_dir, self.config, target_path=self.config_path)
+                self._notify(APP_NAME, f"Активный движок: {engine_name}")
+            else:
+                self._notify(APP_NAME, f"Не удалось переключить движок на {engine_name}", "warning")
+
+        self._prune_bg_threads()
+        t = threading.Thread(target=_switch, daemon=True, name="dicto-engine-switch")
+        self._bg_threads.append(t)
+        t.start()
+
+    def _on_toggle_calm(self) -> None:
+        cur = bool(self.config.get("ui", {}).get("calm_mode", False))
+        self.config.setdefault("ui", {})["calm_mode"] = not cur
+        save_config(self.data_dir, self.config, target_path=self.config_path)
+
+    def _on_open_logs(self) -> None:
+        log_path = self.data_dir / LOG_FILENAME
+        if log_path.exists():
+            self.platform.open_path(log_path)
+
+    def _on_restart(self) -> None:
+        cmd = [sys.executable, "-m", "dicto"]
+        if self.data_dir is not None:
+            cmd.extend(["--data-dir", str(self.data_dir)])
+        if self.config_path is not None:
+            cmd.extend(["--config", str(self.config_path)])
+        self.shutdown()
+        self.platform.spawn_detached(cmd, cwd=self.app_dir)
+
+    def shutdown(self, timeout_sec: float = SHUTDOWN_TIMEOUT_SEC) -> None:
+        """Корректное завершение всех подсистем без os._exit(0)."""
+        with self._shutdown_lock:
+            if self._shut_down:
+                return
+            self._shut_down = True
+
+        self.state.shutdown_event.set()
+        if self.ipc_server is not None:
+            try:
+                self.ipc_server.stop(join_timeout=min(2.0, timeout_sec))
+            except Exception as exc:
+                logger.warning("Ошибка остановки IPC-сервера: %s", exc)
+
+        for t in list(self._bg_threads):
+            if t.is_alive() and t is not threading.current_thread():
+                t.join(timeout=timeout_sec)
+
+        self._stop_audio_stream()
+        self.platform.unregister_all_hotkeys()
+
+        if self.floating_card is not None:
+            try:
+                self.floating_card.dismiss(restore_clipboard=True)
+            except Exception:
+                pass
+
+        if self.overlay is not None:
+            try:
+                self.overlay.stop()
+            except Exception:
+                pass
+
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
+
+        self.engine_manager.unload()
+        if self.post_processor is not None:
+            try:
+                self.post_processor.unload()
+            except Exception:
+                pass
+
+        if self.single_instance_guard is not None:
+            try:
+                self.single_instance_guard.release()
+            finally:
+                self.single_instance_guard = None
+
+    def run(self) -> int:
+        setup_logging(self.data_dir)
+        self.platform.set_process_dpi_aware()
+        self._register_nvidia_dll_dirs()
+
+        guard = self.platform.acquire_single_instance(SINGLE_INSTANCE_MUTEX_NAME)
+        if guard is None:
+            self.platform.show_alert(APP_NAME, f"{APP_NAME} уже запущен.", level="warning")
+            return 0
+        self.single_instance_guard = guard
+
+        try:
+            self.engine_manager.load_initial(self.config, error_log_path=self.data_dir / LOG_FILENAME)
+            if self.post_processor is not None:
+                self.post_processor.initialize()
+
+            self.ipc_server = FileTranscriptionServer(
+                acquire_model=self.engine_manager.begin_file_job,
+                release_model=self.engine_manager.end_file_job,
+                engine_state_cond=self.state.engine_state_cond,
+                live_dictation_event=self.state.live_dictation_event,
+                model_lock=self.state.model_lock,
+                on_notify=self._notify,
+                host=IPC_HOST,
+                port=IPC_PORT,
+                default_language=str(self.config.get("whisper", {}).get("language", "ru")),
+            )
+            self.ipc_server.start()
+
+            hk = self.config.get("hotkeys", {})
+            self.platform.register_hotkey(hk.get("dictation", "ctrl+alt+d"), self._on_hotkey_dictation)
+            self.platform.register_hotkey(hk.get("voice_edit", "ctrl+alt+f"), self._on_hotkey_voice_edit)
+            self.platform.register_hotkey(hk.get("ai_lookup", "ctrl+alt+t"), self._on_hotkey_ai_lookup)
+
+            self._dashboard: Optional[DashboardWindow] = None
+
+            def _toggle_dashboard_ui() -> None:
+                if self.overlay is None or self.overlay.root is None:
+                    return
+                if self._dashboard is None:
+                    self._dashboard = DashboardWindow(
+                        self.overlay.root,
+                        get_active_engine=lambda: self.state.active_engine_name,
+                        get_calm_mode=lambda: bool(self.config.get("ui", {}).get("calm_mode", False)),
+                        on_select_engine=self._on_select_engine,
+                        on_toggle_calm=self._on_toggle_calm,
+                        on_open_logs=self._on_open_logs,
+                        on_quit=self.shutdown,
+                    )
+                self._dashboard.toggle()
+
+            self.overlay = RecordingOverlay(
+                is_recording=lambda: self.state.recording,
+                get_audio_level=lambda: self._audio_level,
+                get_calm_mode=lambda: bool(self.config.get("ui", {}).get("calm_mode", False)),
+                platform=self.platform,
+                on_toggle_dashboard=_toggle_dashboard_ui,
+            )
+            self.overlay.start()
+
+            import pystray
+
+            menu = build_tray_menu(
+                get_active_engine=lambda: self.state.active_engine_name,
+                get_calm_mode=lambda: bool(self.config.get("ui", {}).get("calm_mode", False)),
+                on_select_engine=self._on_select_engine,
+                on_toggle_calm=self._on_toggle_calm,
+                on_open_dashboard=lambda: self.overlay.request_dashboard_toggle() if self.overlay else None,
+                on_open_logs=self._on_open_logs,
+                on_restart=self._on_restart,
+                on_quit=self.shutdown,
+            )
+            self.tray_icon = pystray.Icon(APP_NAME, create_status_icon("#10b981"), APP_NAME, menu)
+            self.platform.play_cue(SoundCue.READY)
+            self.tray_icon.run()
+            return 0
+        finally:
+            self.shutdown()
+
+
+def run_self_check(
+    app_dir: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
+    config_path: Optional[Path] = None,
+) -> int:
+    """Диагностика окружения (`python -m dicto --check`)."""
+    root = Path(app_dir) if app_dir is not None else Path(__file__).resolve().parent.parent
+    plat = get_platform()
+    resolved_data = Path(data_dir) if data_dir is not None else plat.get_app_data_dir(root)
+    cfg = load_config(resolved_data, explicit_path=config_path)
+    hw = detect_hardware()
+    w_dev, w_ct = resolve_whisper_device(
+        cfg["whisper"]["device"], cfg["whisper"]["compute_type"], hardware=hw
+    )
+    slm_layers = resolve_slm_gpu_layers(cfg["post_processor"]["device"], hardware=hw)
+
+    print(f"{APP_NAME} v{APP_VERSION} — self-check")
+    print(f"  data_dir: {resolved_data}")
+    print(f"  engine:   {cfg['engine']}")
+    print(f"  whisper:  model={cfg['whisper']['model']}, device={w_dev} ({w_ct}), lang={cfg['whisper']['language']}")
+    print(f"  slm:      mode={cfg['post_processor']['mode']}, enabled={cfg['post_processor']['enabled']}, n_gpu_layers={slm_layers}")
+    print(f"  hardware: cuda={hw.has_cuda}, gpu={hw.gpu_name or 'CPU-only'}, source={hw.source}")
+    print(f"  tinyasr_lib: {plat.shared_lib_filename('tinyasr')}")
+    return 0
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="dicto", description=f"{APP_NAME} voice assistant")
+    parser.add_argument("--check", action="store_true", help="Run environment and config self-check")
+    parser.add_argument("--data-dir", type=Path, default=None, help="Override config/logs directory")
+    parser.add_argument("--config", type=Path, default=None, help="Explicit config.json path")
+    args = parser.parse_args(argv)
+
+    if args.check:
+        return run_self_check(data_dir=args.data_dir, config_path=args.config)
+
+    app = DictoApp(data_dir=args.data_dir, config_path=args.config)
+    return app.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

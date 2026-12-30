@@ -6,10 +6,8 @@ TDD верификация оптимизации задержки SmartPostProc
 """
 
 import unittest
-from post_processor import (
-    SmartPostProcessor,
-    DummyPostProcessorBackend,
-)
+from dicto.postprocess import SmartPostProcessor
+from tests.fakes import DummyPostProcessorBackend
 
 
 class TestPostProcessorLatency(unittest.TestCase):

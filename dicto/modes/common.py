@@ -1,0 +1,95 @@
+"""Общая координация режимов Dicto (атомарный state-gate, clipboard, focus)."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Callable, Optional
+
+from dicto.platform import ClipboardSnapshot, PlatformAdapter, SoundCue
+from dicto.postprocess.rules import apply_rules_pipeline
+from dicto.state import AppState, DictationMode
+
+logger = logging.getLogger("dicto.modes")
+
+
+def is_slm_ready(state: AppState) -> bool:
+    """Единая проверка готовности SLM для Voice Edit и AI Lookup."""
+    pp = state.post_processor
+    if pp is None:
+        return False
+    if hasattr(pp, "is_slm_available"):
+        return bool(pp.is_slm_available())
+    return bool(getattr(pp, "enabled", False) and getattr(pp, "is_ready", False))
+
+
+def notify_slm_unavailable(
+    platform: PlatformAdapter,
+    on_notify: Optional[Callable[[str, str, str], None]],
+    mode_label: str,
+) -> None:
+    """Вежливо предупреждает пользователя, что режим требует включённой SLM."""
+    platform.play_cue(SoundCue.WARNING)
+    msg = f"Режим «{mode_label}» недоступен: языковая модель отключена (режим rules_only)."
+    logger.info(msg)
+    if on_notify is not None:
+        try:
+            on_notify("Dicto", msg, "warning")
+        except Exception:
+            pass
+
+
+def process_dictation_text(
+    raw_text: str,
+    state: AppState,
+    config: Optional[dict[str, Any]] = None,
+) -> str:
+    """Прогоняет распознанный текст через SLM (если готова) или правила (Lite/fallback)."""
+    if not raw_text:
+        return ""
+    cfg = config or {}
+    text_rules = cfg.get("text_rules", {}) if isinstance(cfg.get("text_rules"), dict) else {}
+    audio_cfg = cfg.get("audio", {}) if isinstance(cfg.get("audio"), dict) else {}
+    short_max = int(audio_cfg.get("short_text_max_words", 3))
+
+    pp = state.post_processor
+    if pp is not None and getattr(pp, "enabled", False) and getattr(pp, "is_ready", False):
+        return pp.process(raw_text)
+    return apply_rules_pipeline(raw_text, text_rules_config=text_rules, short_text_max_words=short_max)
+
+
+def paste_text_with_snapshot(
+    text: str,
+    target_hwnd: int,
+    platform: PlatformAdapter,
+    snapshot: Optional[ClipboardSnapshot] = None,
+) -> bool:
+    """Вставляет текст через безопасный снимок/восстановление буфера и Focus Guard."""
+    if not text:
+        return False
+    saved = snapshot if snapshot is not None else platform.snapshot_clipboard()
+    if not platform.clipboard_copy(text):
+        logger.warning("Не удалось скопировать результат в буфер обмена.")
+        platform.play_cue(SoundCue.ERROR)
+        return False
+    ok = platform.paste_into_window(hwnd=target_hwnd if target_hwnd > 0 else None)
+    if not ok:
+        platform.play_cue(SoundCue.WARNING)
+        # Оставляем результат в буфере, чтобы пользователь мог вставить вручную
+        return False
+    # Восстанавливаем исходный буфер только если он был текстовым или не-текстовым (без затирания)
+    if not saved.is_non_text and saved.text is not None:
+        platform.restore_clipboard(saved)
+    return True
+
+
+def begin_mode_or_warn(
+    state: AppState,
+    target: DictationMode,
+    platform: PlatformAdapter,
+) -> bool:
+    """Атомарный вход в режим с учётом переключения ASR-движка."""
+    with state.engine_state_cond:
+        if state.is_switching_engine:
+            platform.play_cue(SoundCue.WARNING)
+            return False
+    return state.try_begin_mode(target)

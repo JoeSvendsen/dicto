@@ -10,7 +10,7 @@ import threading
 import pytest
 from pathlib import Path
 from unittest.mock import MagicMock
-from file_transcriber import format_timestamp, transcribe_file
+from dicto.transcribe.file_transcriber import format_timestamp, transcribe_file
 
 
 def test_format_timestamp():

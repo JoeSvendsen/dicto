@@ -1,0 +1,73 @@
+"""Подсистема детерминированной и SLM-постобработки Dicto."""
+
+from dicto.postprocess.llm import (
+    DEFAULT_FILENAME,
+    DEFAULT_MODEL_DIR,
+    DEFAULT_REPO_ID,
+    MODEL_REGISTRY,
+    BaseLLMBackend,
+    LlamaCppBackend,
+    resolve_default_n_threads,
+)
+from dicto.postprocess.processor import (
+    MIN_FREE_VRAM_MB,
+    MIN_VRAM_PREFLIGHT_MB,
+    SmartPostProcessor,
+    create_post_processor,
+    get_free_vram_mb,
+    resolve_model_path,
+)
+from dicto.postprocess.prompts import (
+    DEFAULT_SYSTEM_PROMPT,
+    LOOKUP_SYSTEM_PROMPT,
+    TRANSFORMATION_SYSTEM_PROMPT,
+    calculate_lookup_max_tokens,
+    sanitize_lookup_response,
+    sanitize_transformation_response,
+)
+from dicto.postprocess.rules import (
+    PROJECT_TERMS,
+    apply_project_terms,
+    apply_question_guard,
+    apply_rules_pipeline,
+    apply_spoken_punctuation,
+    apply_word_corrections,
+    capitalize_sentences,
+    clean_speech_stutters,
+    compile_project_terms,
+    filter_hallucinations,
+    remove_trailing_period,
+)
+
+__all__ = [
+    "BaseLLMBackend",
+    "DEFAULT_FILENAME",
+    "DEFAULT_MODEL_DIR",
+    "DEFAULT_REPO_ID",
+    "DEFAULT_SYSTEM_PROMPT",
+    "LOOKUP_SYSTEM_PROMPT",
+    "LlamaCppBackend",
+    "MIN_FREE_VRAM_MB",
+    "MIN_VRAM_PREFLIGHT_MB",
+    "MODEL_REGISTRY",
+    "PROJECT_TERMS",
+    "SmartPostProcessor",
+    "TRANSFORMATION_SYSTEM_PROMPT",
+    "apply_project_terms",
+    "apply_question_guard",
+    "apply_rules_pipeline",
+    "apply_spoken_punctuation",
+    "apply_word_corrections",
+    "calculate_lookup_max_tokens",
+    "capitalize_sentences",
+    "clean_speech_stutters",
+    "compile_project_terms",
+    "create_post_processor",
+    "filter_hallucinations",
+    "get_free_vram_mb",
+    "remove_trailing_period",
+    "resolve_default_n_threads",
+    "resolve_model_path",
+    "sanitize_lookup_response",
+    "sanitize_transformation_response",
+]

@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dicto"
+version = "2.0.0"
+description = "Local-first voice dictation, voice editing, AI lookup, and file transcription for desktop"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Daniel Gächter (original whisper-type)" },
+]
+dependencies = [
+    "av>=12.0",
+    "keyboard>=0.13.5; sys_platform == 'win32'",
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "pyperclip>=1.9",
+    "pystray>=0.19.5",
+    "pywin32>=306; sys_platform == 'win32'",
+    "sounddevice>=0.4.6",
+]
+
+[project.optional-dependencies]
+whisper = [
+    "faster-whisper>=1.1.0",
+]
+slm = [
+    "huggingface-hub>=0.25",
+    "llama-cpp-python>=0.3.0",
+]
+cuda = [
+    "nvidia-cublas-cu12",
+    "nvidia-cudnn-cu12",
+]
+full = [
+    "faster-whisper>=1.1.0",
+    "huggingface-hub>=0.25",
+    "llama-cpp-python>=0.3.0",
+    "nvidia-cublas-cu12",
+    "nvidia-cudnn-cu12",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+dicto = "dicto.app:main"
+dicto-transcribe = "dicto.transcribe.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["dicto*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

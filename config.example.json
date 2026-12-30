@@ -1,0 +1,75 @@
+{
+  "engine": "tinyasr",
+  "whisper": {
+    "model": "large-v3-turbo",
+    "device": "auto",
+    "compute_type": "auto",
+    "language": "ru",
+    "initial_prompt": ""
+  },
+  "tinyasr": {
+    "model_dir": "models/tinyasr",
+    "langs": "ru,en",
+    "threads": null,
+    "beam": 0
+  },
+  "hotkeys": {
+    "dictation": "ctrl+alt+d",
+    "voice_edit": "ctrl+alt+f",
+    "ai_lookup": "ctrl+alt+t"
+  },
+  "audio": {
+    "sample_rate": 16000,
+    "short_text_max_words": 3,
+    "pause_period_threshold": 0.4
+  },
+  "text_rules": {
+    "spoken_punctuation": {
+      "[\\s,]*(?:двоеточие)[\\s,]*": ": ",
+      "[\\s,]*(?:точка с запятой)[\\s,]*": "; ",
+      "[\\s,]*(?:восклицательный знак)": "!",
+      "[\\s,]*(?:вопросительный знак)": "?",
+      "[\\s,]*(?:тире|дефис)[\\s,]*": " - ",
+      "[\\s,]*(?:косая черта|слэш|slash)[\\s,]*": "/",
+      "[\\s,]*(?:кавычки)": "\"",
+      "[\\s,]*(?:точка)": ".",
+      "[\\s,]*(?:запятая)": ", "
+    },
+    "word_corrections": {},
+    "project_terms": [],
+    "hallucination_phrases": [
+      "редактор субтитров",
+      "[музыка]",
+      "музыка",
+      "субтитры",
+      "подписчики",
+      "продолжение следует",
+      "thanks for watching",
+      "thank you for watching"
+    ]
+  },
+  "post_processor": {
+    "mode": "rules_only",
+    "enabled": false,
+    "model": "qwen2.5-1.5b",
+    "model_path": "models/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+    "fallback_model_path": "models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+    "device": "auto",
+    "n_threads": null,
+    "timeout_sec": 2.5,
+    "min_overlap_ratio": 0.4,
+    "system_prompt": "",
+    "voice_edit": {
+      "max_tokens": 1200,
+      "max_selected_chars": 3500
+    },
+    "ai_lookup": {
+      "max_tokens": 1024,
+      "default_action": "Переведи на русский язык"
+    }
+  },
+  "ui": {
+    "calm_mode": false,
+    "debug_transcription": false
+  }
+}

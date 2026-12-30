@@ -1,164 +1,128 @@
-# Whisper Type
+# Dicto
 
-Local voice-to-text dictation for Windows. Press a hotkey, speak, text appears. Runs fully offline on your NVIDIA GPU with OpenAI's Whisper large-v3, delivering near-perfect accuracy for English, German, and 90+ other languages.
+Local-first voice dictation, voice editing, AI lookup, and media file transcription for Windows — works on **both CPU-only laptops and NVIDIA CUDA GPUs**.
 
-**[Download ZIP](https://github.com/TryoTrix/whisper-type/archive/refs/heads/master.zip)** | Requires Windows + NVIDIA GPU + Python 3.12+
+**[Русская версия (README.ru.md)](README.ru.md)**
 
 ![Demo](demo.gif)
 
 ## Features
 
-- **Hotkey dictation:** Press `CTRL+ALT+D`, speak, press again, text gets pasted into the active window
-- **Offline & private:** Everything runs locally on your GPU, no audio ever leaves your machine
-- **Fast:** 73 seconds of speech transcribed in 7.7 seconds (9.5x real-time on RTX 4060)
-- **Accurate:** CUDA float16 with beam search, handles dialects, background music, and long pauses
-- **Multi-language:** Works with English, German, and all other Whisper-supported languages
-- **Dashboard:** Click the tray icon to see today's stats, recent transcription history with click-to-copy, and quick actions (Calm Mode, restart, quit)
-- **Electric Border recording overlay:** Animated microphone icon with dual-ring plasma effect (2D pixel displacement, breathing pulse, core flash), pre-rendered at 30fps. Red pulsing bar across all monitors
-- **Calm Mode:** Toggle in the dashboard to replace the animated overlay with a simple static icon. Setting persists across restarts
-- **Spoken punctuation:** Say "colon", "question mark" etc. and get the actual character (configurable)
-- **Hallucination filter:** Known Whisper phantom outputs are detected and discarded
-- **System tray:** Runs quietly in the background with a color-coded status icon (gray/green/red)
-- **Audio feedback:** Beep tones on start/stop so you know when recording begins and ends
-- **History log:** All transcriptions are saved with timestamps to `whisper-history.log`
-- **Autostart:** Launches automatically on Windows login
-- **Single file:** The entire tool is one Python script, easy to understand and customize
+- **Dictation (`Ctrl+Alt+D`):** Speak, release/stop, text appears in the active window with safe clipboard snapshot & restore and Focus Guard.
+- **Voice Edit (`Ctrl+Alt+F`):** Select any text and give a voice instruction (rewrite, fix tone, refactor) powered by a local SLM (Qwen 2.5).
+- **AI Lookup (`Ctrl+Alt+T`):** Select text and ask a question or request translation/summary in a floating Liquid Glass card (original clipboard is always restored).
+- **File Transcription:** Right-click audio/video files in Explorer or run `python whisper-transcribe.py <file>` to stream `.txt` and `.md` transcripts with timestamps (via local IPC when Dicto is running, or standalone).
+- **Two clean ASR engines:**
+  - **TinyASR (default):** Ultra-light CPU engine (~41 MB total with Silero VAD, `en-ru-uk`). Instant startup, no GPU required.
+  - **Whisper (`large-v3-turbo`):** High-accuracy multilingual engine (CUDA `int8_float16` or CPU `int8` fallback). Legacy `small` and `base` models were intentionally removed because TinyASR outperforms them on CPU.
+- **Isolated platform layer:** All OS-specific integrations live behind `dicto/platform/base.py` (`Win32Platform` today, ready for future macOS/Linux adapters).
 
-## Installation
+## Hardware Profiles
 
-### Prerequisites
+| Profile | Target Hardware | ASR Engines | Post-Processing | Dependencies |
+| :--- | :--- | :--- | :--- | :--- |
+| **Lite** | Any CPU-only PC / laptop | TinyASR (CPU) | Fast deterministic rules (`rules_only`) | Base deps (includes PyAV, **no PyTorch / CUDA**) |
+| **Full (CPU)** | CPU-only PC wanting Whisper/SLM | TinyASR + Whisper `large-v3-turbo` (CPU `int8`) | Local Qwen 2.5 (`n_gpu_layers=0`) | Base + `[whisper,slm]` (**no CUDA**) |
+| **Full (GPU)** | NVIDIA CUDA GPU | TinyASR + Whisper `large-v3-turbo` (`int8_float16`) | Local Qwen 2.5 (`n_gpu_layers=-1`) | Base + `[whisper,slm,cuda]` |
 
-- Windows 10/11
-- Python 3.12+
-- NVIDIA GPU with CUDA support (tested on RTX 4060)
-- Up-to-date NVIDIA driver
+## Quick Start (Windows 10/11)
 
-### Setup
+1. Clone or download this repository (requires **Python 3.10+**):
+   ```powershell
+   git clone <your-repo-url> dicto
+   cd dicto
+   ```
+2. Run the unified installer:
+   ```powershell
+   install.bat
+   ```
+   The installer auto-detects NVIDIA GPU via `nvidia-smi` and picks **Lite** or **Full**. You can pass flags directly:
+   - `install.bat --profile lite`
+   - `install.bat --profile full` (CPU-only skips CUDA extras automatically)
+   - `install.bat --profile full --cuda` (force CUDA extras)
+   - `install.bat --autostart --context-menu` (opt-in Windows integration)
+   - `install.bat --verify` (run `python -m dicto --check`)
+3. Start Dicto:
+   ```powershell
+   start_dicto.bat
+   ```
+   Or via CLI: `.\venv\Scripts\python.exe -m dicto` (self-check: `.\venv\Scripts\python.exe -m dicto --check`).
 
+Backward-compatible entry wrappers `whisper-dictate.py` and `whisper-transcribe.py` are preserved for existing shortcuts.
+
+## Hotkeys
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+Alt+D` | Start / stop dictation |
+| `Ctrl+Alt+F` | Voice Edit selected text (requires SLM enabled) |
+| `Ctrl+Alt+T` | AI Lookup floating card (requires SLM enabled) |
+
+Left-click or right-click the system tray icon to switch between **TinyASR** and **Whisper (`large-v3-turbo`)**, toggle **Calm Mode**, open logs, restart, or quit cleanly.
+
+## Configuration (`config.json`)
+
+On first run, `config.json` is created from `config.example.json` (and never committed — it is listed in `.gitignore`). If a legacy `whisper-config.json` exists, Dicto migrates it automatically without deleting the old file.
+
+Key options:
+- `engine`: `"tinyasr"` (default) or `"whisper"`
+- `whisper.model`: `"large-v3-turbo"` (legacy `"small"`/`"base"` trigger a warning and fall back to `"large-v3-turbo"`)
+- `whisper.device` / `whisper.compute_type`: `"auto"` (selects CUDA or CPU `int8`)
+- `whisper.language`: `"ru"` (set to `"en"`, `"de"`, etc. or `null` for auto-detect)
+- `text_rules.spoken_punctuation`: custom regex-to-character map (invalid regexes are logged and skipped safely)
+- `text_rules.word_corrections` / `text_rules.project_terms`: your personal vocabulary (kept empty in `config.example.json`)
+- `text_rules.hallucination_phrases`: filtered phantom phrases
+- `post_processor.mode`: `"rules_only"` (Lite) or `"slm"` (Full)
+- `post_processor.n_threads`: `null` (auto: half of CPU cores, no hardcoded cap of 4)
+- `post_processor.system_prompt`: custom prompt (empty string uses neutral built-in prompt)
+
+Override the config/logs directory with `--data-dir <path>` or `DICTO_DATA_DIR`.
+
+## TinyASR Binary (`tinyasr.dll`) & Release Notes
+
+`tinyasr.dll` is built from [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) (Rust `c-api`). Weights (`en-ru-uk.tzf`, `silero_vad.onnx`) are downloaded automatically.
+
+For end users without Rust/MSVC:
+1. Place prebuilt x64 `tinyasr.dll` into `models/tinyasr/tinyasr.dll`, **or**
+2. Pass a verified release URL:
+   ```powershell
+   python setup_dicto.py --tinyasr-url <URL> --tinyasr-sha256 <SHA256>
+   ```
+   Unverified downloads are rejected unless `--allow-unverified-dll` is explicitly passed.
+3. If you have Rust + MSVC + Git installed, build from source:
+   ```powershell
+   python setup_dicto.py --build-tinyasr
+   ```
+
+**Publishing a GitHub Release:** Build `tinyasr.dll` (`cargo rustc --release --features c-api --lib --crate-type cdylib`), compute `Get-FileHash tinyasr.dll -Algorithm SHA256`, upload the DLL as a release asset, and share the URL + SHA-256 hash.
+
+## Architecture
+
+```text
+dicto/
+├── app.py, constants.py, config.py, state.py, hardware.py, logging_setup.py
+├── audio/        # capture (fade-out/padding, RMS), PyAV decode
+├── asr/          # TinyAsrEngine, WhisperEngine (large-v3-turbo only), EngineManager
+├── postprocess/  # UTF-8 rules, neutral prompts, LlamaCppBackend, SmartPostProcessor
+├── modes/        # Dictation, Voice Edit, AI Lookup (shared state-gate & clipboard safety)
+├── transcribe/   # Streaming .txt/.md transcriber, IPC server, standalone CLI
+├── ui/           # Tray, overlay, FloatingCardWindow, DashboardWindow
+└── platform/     # PlatformAdapter ABC, Win32Platform, Explorer context menu
 ```
-git clone https://github.com/TryoTrix/whisper-type.git
-cd whisper-type
-install.bat
+
+Run tests:
+```powershell
+.\venv\Scripts\python.exe -m pytest -q
 ```
 
-The installer will:
-1. Check for Python, pip, and NVIDIA GPU
-2. Install all Python packages
-3. Create an autostart shortcut
-4. Download the Whisper model (~3 GB, one-time)
-5. Start the dictation tool
+## Troubleshooting
 
-## Usage
+- **Missing `tinyasr.dll`:** See the TinyASR section above; `setup_dicto.py` exits cleanly without leaving `.part` files and prints exact instructions.
+- **Voice Edit / AI Lookup says SLM disabled:** Enable `post_processor.mode: "slm"` and `"enabled": true` (or reinstall with `--profile full`).
+- **No GPU / CUDA errors:** Dicto automatically falls back to CPU (`int8` for Whisper, `n_gpu_layers=0` for Qwen 2.5). Verify with `python -m dicto --check`.
 
-| Action | Shortcut |
-|--------|----------|
-| Start/stop recording | `CTRL+ALT+D` |
-| Restart (if hook is lost) | `CTRL+ALT+W` |
+## License & Credits
 
-**Tray icon colors:**
+MIT License — see [LICENSE](LICENSE). Originally forked from `whisper-type` by **Daniel Gächter** (original MIT copyright preserved).
 
-| Color | Status |
-|-------|--------|
-| Gray | Model loading (~4s) |
-| Green | Ready |
-| Red | Recording |
-
-Left-click the tray icon to open the dashboard with stats, history, and actions. Right-click for the context menu.
-
-### Tip: Mouse shortcut
-
-With Razer Synapse (or similar software) you can map `CTRL+ALT+D` to a mouse button, e.g. Hypershift + scroll wheel click. Dictate without touching the keyboard.
-
-## Spoken Punctuation
-
-Say the word, the tool inserts the character. The default mapping uses German words but can be customized in the `SPOKEN_PUNCTUATION` dictionary at the top of `whisper-dictate.py`.
-
-| Spoken word | Result |
-|-------------|--------|
-| Doppelpunkt | `: ` |
-| Semikolon | `; ` |
-| Ausrufezeichen | `!` |
-| Fragezeichen | `?` |
-| Gedankenstrich | ` - ` |
-| Schrägstrich / Slash | `/` |
-| Anführungszeichen | `"` |
-
-## Configuration
-
-All settings are defined as variables at the top of `whisper-dictate.py`:
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `MODEL_SIZE` | Whisper model | `large-v3` |
-| `INITIAL_PROMPT` | Domain-specific terms for better recognition | Comma-separated list |
-| `SPOKEN_PUNCTUATION` | Word-to-character mapping (regex) | See table above |
-| `NO_SPEECH_THRESHOLD` | Silence detection threshold | `None` (disabled, VAD handles this) |
-| `SHORT_TEXT_MAX_WORDS` | Remove trailing period for <= N words | `3` |
-| `DEBUG_TRANSCRIPTION` | Write segment details to history log | `True` |
-
-To switch the language, change the `language="de"` parameter in the `model.transcribe()` call to your language code (e.g. `"en"` for English).
-
-## Speed & Accuracy
-
-Uses Whisper `large-v3` with `float16` precision and `beam_size=5` for the best balance of quality and speed. Near-perfect accuracy for both English and German, including dialects and background music.
-
-Benchmarks on RTX 4060:
-
-| Scenario | Audio duration | Transcription time | Real-time factor |
-|----------|----------------|-------------------|-----------------|
-| Short dictation (1-3 words) | 2-4s | ~0.5s | 4-6x |
-| Medium dictation (1-2 sentences) | 4-10s | ~1s | 5-10x |
-| Long dictation (6 sentences) | ~55s | ~5s | 11x |
-| Very long dictation (20 segments) | 73s | 7.7s | 9.5x |
-
-If you prefer faster transcriptions over maximum accuracy, switch to `large-v3-turbo` with `beam_size=3` (~3-5x faster).
-
-## How It Works
-
-1. **Hotkey** triggers audio recording via `sounddevice`
-2. **Audio** is captured as a NumPy array at 16kHz (no WAV file intermediary)
-3. **Whisper** transcribes with `faster-whisper` (CTranslate2 backend) on your GPU
-4. **Post-processing** applies spoken punctuation replacement and hallucination filtering
-5. **Output** is pasted into the active window via clipboard
-
-The recording overlay uses pre-rendered animation frames (90 frames, 30fps) with 2D pixel displacement simulating SVG feDisplacementMap. A dual-ring system (inner plasma ring + outer orbit ring) with independent noise fields creates the electric border effect. All blur layers are pre-composited before the frame loop for minimal CPU usage during recording.
-
-## Platform Compatibility
-
-| Platform | Status | Reason |
-|----------|--------|--------|
-| Windows 10/11 + NVIDIA GPU | Fully supported | Developed and tested |
-| Linux + NVIDIA GPU | Not compatible | Uses Win32 APIs (kernel32, user32, winsound) |
-| macOS (Intel/Apple Silicon) | Not compatible | No CUDA support, no Win32 APIs |
-
-The Whisper engine itself (faster-whisper) runs cross-platform, but the integration layer (global hotkey, clipboard, overlay, system tray, audio feedback) is built on Windows APIs.
-
-**Contributions welcome!** If you'd like to port Whisper Type to Linux or macOS, PRs are appreciated. The main components that need platform-specific replacements are:
-- Global hotkey listener (`keyboard` library -> e.g. `pynput`)
-- Clipboard paste (`pyperclip` + `keyboard.send("ctrl+v")` -> `xdotool`/`pbpaste`)
-- System tray icon (`pystray` works cross-platform, minor adjustments needed)
-- Recording overlay (tkinter with Win32 click-through -> platform-specific window flags)
-- Audio feedback (`winsound.Beep` -> e.g. `simpleaudio`)
-- GPU: Linux has CUDA support, macOS would need CoreML or CPU fallback
-
-## System Requirements
-
-| Component | Minimum | Recommended |
-|-----------|---------|-------------|
-| OS | Windows 10 | Windows 11 |
-| GPU | NVIDIA with CUDA | RTX 3060+ |
-| VRAM | 4 GB | 8 GB |
-| Python | 3.12+ | 3.12+ |
-| RAM | 8 GB | 16 GB |
-
-## Author
-
-Built by Daniel Gächter.
-
-Check out my other projects:
-- **[SEO Agent](https://seo-agent.ch)** - SEO services and web development in Switzerland
-- **[Lotus Academy](https://nachhilfe-lotusacademy.ch)** - Tutoring school in German-speaking Switzerland
-
-## License
-
-MIT
+Built with [TinyASR](https://github.com/dkaraush/tinyasr), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [Silero VAD](https://github.com/snakers4/silero-vad), and [Qwen 2.5](https://huggingface.co/Qwen) via `llama-cpp-python`.

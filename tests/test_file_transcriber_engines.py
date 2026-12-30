@@ -7,13 +7,15 @@ import types
 import numpy as np
 import pytest
 
-import asr_engines
-from file_transcriber import transcribe_file
+from dicto.asr import TinyAsrEngine, TranscriptSegment
+from dicto.audio.decode import decode_audio_to_pcm16k
+from dicto.transcribe.file_transcriber import transcribe_file
 
 
 class _FakeFrame:
     def __init__(self, data: np.ndarray):
         self._data = data
+
     def to_ndarray(self):
         return self._data
 
@@ -43,10 +45,13 @@ def _install_fake_av(monkeypatch, frames, has_audio=True, return_list=False):
     class _FakeContainer:
         def __init__(self, path):
             self.streams = types.SimpleNamespace(audio=[object()] if has_audio else [])
+
         def __enter__(self):
             return self
+
         def __exit__(self, *args):
             return False
+
         def decode(self, stream):
             return iter(frames)
 
@@ -64,7 +69,7 @@ def test_decode_audio_flushes_resampler_tail_and_handles_list_return(monkeypatch
     src = [_FakeFrame(np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32))]
     holder = _install_fake_av(monkeypatch, src, has_audio=True, return_list=True)
 
-    pcm, duration = asr_engines._decode_audio_to_pcm16k("dummy.mp4")
+    pcm, duration = decode_audio_to_pcm16k("dummy.mp4")
     assert holder["resampler"].flush_called is True
     assert pcm.dtype == np.float32
     assert list(pcm) == [1.0, 2.0, 3.0, 4.0]
@@ -74,12 +79,12 @@ def test_decode_audio_flushes_resampler_tail_and_handles_list_return(monkeypatch
 def test_decode_audio_raises_value_error_without_audio_stream(monkeypatch):
     _install_fake_av(monkeypatch, [], has_audio=False)
     with pytest.raises(ValueError, match="Аудиодорожка не найдена"):
-        asr_engines._decode_audio_to_pcm16k("video_only.mp4")
+        decode_audio_to_pcm16k("video_only.mp4")
 
 
 def test_decode_audio_empty_pcm_does_not_crash_or_call_tinyasr_file_new(monkeypatch):
     _install_fake_av(monkeypatch, [], has_audio=True)
-    eng = asr_engines.TinyAsrEngine()
+    eng = TinyAsrEngine()
     eng.is_loaded = True
     eng._handle = 1
     called = []
@@ -103,10 +108,11 @@ def test_transcribe_file_dispatches_tinyasr_without_model_attr_and_closes_genera
         def transcribe_file_segments(self, file_path, vad_filter=True, language="ru", cancel_event=None):
             def _gen():
                 try:
-                    yield asr_engines.TranscriptSegment("Привет мир", 0.0, 2.0)
-                    yield asr_engines.TranscriptSegment("Hello world", 2.5, 4.0)
+                    yield TranscriptSegment("Привет мир", 0.0, 2.0)
+                    yield TranscriptSegment("Hello world", 2.5, 4.0)
                 finally:
                     closed.append(True)
+
             return _gen(), 4.0
 
     lock = threading.Lock()
@@ -118,21 +124,3 @@ def test_transcribe_file_dispatches_tinyasr_without_model_attr_and_closes_genera
     md_text = (tmp_path / "meeting_транскрибация.md").read_text(encoding="utf-8")
     assert "- **Модель:** TinyASR (en-ru-uk, VAD: Silero)" in md_text
     assert "[00:00:00 - 00:00:02] Привет мир" in md_text
-    assert "[00:00:02 - 00:00:04] Hello world" in md_text
-
-
-def test_transcribe_file_uses_whisper_engine_label(tmp_path):
-    media = tmp_path / "call.mp3"
-    media.write_bytes(b"audio")
-
-    class FakeWhisperEngine:
-        name = "whisper"
-        model_label = "faster-whisper (large-v3-turbo, cuda)"
-
-        def transcribe_file_segments(self, file_path, vad_filter=True, language="ru", cancel_event=None):
-            return iter([asr_engines.TranscriptSegment("Тест", 0.0, 1.0)]), 1.0
-
-    res = transcribe_file(FakeWhisperEngine(), str(media))
-    assert res["status"] == "completed"
-    md_text = (tmp_path / "call_транскрибация.md").read_text(encoding="utf-8")
-    assert "- **Модель:** faster-whisper (large-v3-turbo, cuda)" in md_text

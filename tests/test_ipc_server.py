@@ -10,7 +10,7 @@ import json
 import socket
 import pytest
 from unittest.mock import MagicMock
-from ipc_server import FileTranscriptionServer, MAX_PAYLOAD
+from dicto.transcribe.ipc_server import FileTranscriptionServer, MAX_PAYLOAD
 
 
 def test_server_queue_and_response(tmp_path):

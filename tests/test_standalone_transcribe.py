@@ -1,50 +1,35 @@
-"""Тесты автономного запуска whisper-transcribe.py с любого CWD (REQ-3, REQ-4)."""
+"""Тесты CLI расшифровки файлов dicto.transcribe.cli (S6)."""
 
-import importlib.util
+from __future__ import annotations
+
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+from dicto.constants import SINGLE_INSTANCE_MUTEX_NAME, STANDALONE_MUTEX_NAME
+from dicto.transcribe import cli
+from tests.fakes import FakePlatform
 
 
-def _load_standalone(name: str):
-    spec = importlib.util.spec_from_file_location(name, PROJECT_ROOT / "whisper-transcribe.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def test_run_standalone_reads_config_from_script_dir_and_unloads_in_finally(tmp_path, monkeypatch):
-    mod = _load_standalone("wt_standalone_ok")
+def test_run_standalone_reads_legacy_config_and_unloads_in_finally(tmp_path, monkeypatch):
     script_dir = tmp_path / "app"
-    other_cwd = tmp_path / "foreign_cwd"
     script_dir.mkdir()
-    other_cwd.mkdir()
-    media = other_cwd / "rec.mp3"
+    media = tmp_path / "rec.mp3"
     media.write_bytes(b"audio")
+    (script_dir / "whisper-config.json").write_text(
+        json.dumps({"asr": {"engine": "tinyasr"}}),
+        encoding="utf-8",
+    )
 
-    cfg_path = script_dir / "whisper-config.json"
-    cfg_path.write_text(json.dumps({"asr": {"engine": "tinyasr"}}), encoding="utf-8")
-
-    monkeypatch.setattr(mod, "__file__", str(script_dir / "whisper-transcribe.py"))
-    monkeypatch.chdir(other_cwd)
-    monkeypatch.setattr(mod, "show_alert", lambda *a, **kw: None)
-    fake_k32 = MagicMock()
-    fake_k32.CreateMutexW.return_value = 123
-    fake_k32.GetLastError.return_value = 0
-    monkeypatch.setattr(mod.ctypes, "windll", MagicMock(kernel32=fake_k32))
-
+    fake_plat = FakePlatform()
     fake_engine = MagicMock()
     fake_engine.name = "tinyasr"
     captured = {}
 
-    import asr_engines
-    import file_transcriber
-
-    def fake_load(config=None, error_log_path=None, on_fallback=None, **kw):
+    def fake_load(config=None, error_log_path=None, on_fallback=None, language="ru", platform=None):
         captured["config"] = config
         captured["error_log_path"] = error_log_path
+        captured["platform"] = platform
         return fake_engine
 
     def fake_transcribe(model=None, file_path=None, language="ru"):
@@ -52,54 +37,75 @@ def test_run_standalone_reads_config_from_script_dir_and_unloads_in_finally(tmp_
         captured["file_path"] = file_path
         raise RuntimeError("stop after check")
 
-    monkeypatch.setattr(asr_engines, "load_engine_with_fallback", fake_load)
-    monkeypatch.setattr(file_transcriber, "transcribe_file", fake_transcribe)
+    monkeypatch.setattr(cli, "load_engine_with_fallback", fake_load)
+    monkeypatch.setattr(cli, "transcribe_file", fake_transcribe)
 
-    mod.run_standalone(str(media))
-
-    assert captured["config"] == {"asr": {"engine": "tinyasr"}}
-    assert captured["error_log_path"] == script_dir / "whisper-error.log"
+    ok = cli.run_standalone(str(media), app_dir=script_dir, platform=fake_plat)
+    assert ok is False
+    assert captured["config"]["engine"] == "tinyasr"
+    assert captured["error_log_path"] == script_dir / "dicto.log"
+    assert captured["platform"] is fake_plat
     assert captured["model"] is fake_engine
     assert captured["file_path"] == str(media)
     fake_engine.unload.assert_called_once()
-    fake_k32.CloseHandle.assert_called_once_with(123)
+    assert STANDALONE_MUTEX_NAME not in fake_plat.active_mutexes
+    assert any(title.startswith("Dicto") for title, _, _ in fake_plat.alerts)
 
 
-def test_run_standalone_fallback_preserves_config_and_appends_log(tmp_path, monkeypatch):
-    mod = _load_standalone("wt_standalone_fb")
-    script_dir = tmp_path / "app"
-    script_dir.mkdir()
+def test_send_to_server_uses_exponential_backoff_timeout(monkeypatch):
+    fake_plat = FakePlatform()
+    sleeps: list[float] = []
+    clock = {"t": 0.0}
+
+    def fake_mono():
+        return clock["t"]
+
+    def fake_sleep(dt):
+        sleeps.append(dt)
+        clock["t"] += dt
+
+    class RefusingSocket:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def settimeout(self, t):
+            pass
+
+        def connect(self, addr):
+            raise ConnectionRefusedError("down")
+
+    monkeypatch.setattr(cli.time, "monotonic", fake_mono)
+    monkeypatch.setattr(cli.time, "sleep", fake_sleep)
+    monkeypatch.setattr(cli.socket, "socket", RefusingSocket)
+
+    ok = cli.send_to_server(
+        "demo.mp3",
+        port=1,
+        timeout_sec=0.35,
+        initial_delay_sec=0.05,
+        max_delay_sec=0.2,
+        platform=fake_plat,
+    )
+    assert ok is False
+    assert sleeps[0] == 0.05
+    assert any(dt > 0.05 for dt in sleeps)
+    assert any(title == "Dicto" and level == "warning" for title, _, level in fake_plat.alerts)
+
+
+def test_main_routes_to_ipc_when_daemon_running(tmp_path, monkeypatch):
     media = tmp_path / "rec.mp3"
     media.write_bytes(b"audio")
-    cfg_path = script_dir / "whisper-config.json"
-    cfg_path.write_text(json.dumps({"asr": {"engine": "tinyasr"}}), encoding="utf-8")
-    err_log = script_dir / "whisper-error.log"
-    err_log.write_text("OLD\n", encoding="utf-8")
+    fake_plat = FakePlatform()
+    fake_plat.active_mutexes.add(SINGLE_INSTANCE_MUTEX_NAME)
 
-    monkeypatch.setattr(mod, "__file__", str(script_dir / "whisper-transcribe.py"))
-    monkeypatch.setattr(mod, "show_alert", lambda *a, **kw: None)
-    fake_k32 = MagicMock()
-    fake_k32.CreateMutexW.return_value = 456
-    fake_k32.GetLastError.return_value = 0
-    monkeypatch.setattr(mod.ctypes, "windll", MagicMock(kernel32=fake_k32))
-
-    fake_whisper = MagicMock()
-    fake_whisper.name = "whisper"
-    import asr_engines
-    import file_transcriber
-
-    def fake_load(config=None, error_log_path=None, on_fallback=None, **kw):
-        Path(error_log_path).open("a", encoding="utf-8").write("STANDALONE_FALLBACK\n")
-        if on_fallback:
-            on_fallback(RuntimeError("missing"))
-        return fake_whisper
-
-    monkeypatch.setattr(asr_engines, "load_engine_with_fallback", fake_load)
-    monkeypatch.setattr(file_transcriber, "transcribe_file", lambda **kw: {"status": "completed"})
-
-    mod.run_standalone(str(media))
-
-    assert json.loads(cfg_path.read_text(encoding="utf-8"))["asr"]["engine"] == "tinyasr"
-    log_text = err_log.read_text(encoding="utf-8")
-    assert "OLD" in log_text and "STANDALONE_FALLBACK" in log_text
-    fake_whisper.unload.assert_called_once()
+    sent = []
+    monkeypatch.setattr(cli, "send_to_server", lambda fp, **kw: (sent.append(fp) or True))
+    rc = cli.main([str(media)], platform=fake_plat)
+    assert rc == 0
+    assert sent == [str(media)]

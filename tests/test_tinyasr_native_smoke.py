@@ -151,7 +151,7 @@ print("SAFE_ERR:", msg)
 )
 def test_tinyasr_engine_recognizes_real_synthesized_speech(tmp_path):
     """Сквозная проверка настоящего TinyAsrEngine (transcribe + transcribe_file_segments) на реальной речи."""
-    import asr_engines
+    from dicto.asr import tinyasr as asr_engines
 
     wav_path = tmp_path / "speech_probe.wav"
     ps_script = (
@@ -187,7 +187,7 @@ def test_tinyasr_engine_recognizes_real_synthesized_speech(tmp_path):
         assert all(s.end >= s.start >= 0.0 for s in segs)
 
         # 2. Проверка живого пайплайна transcribe(pcm, duration, context=None)
-        pcm, pcm_dur = asr_engines._decode_audio_to_pcm16k(wav_path)
+        pcm, pcm_dur = asr_engines.decode_audio_to_pcm16k(wav_path)
         live_text = eng.transcribe(pcm, pcm_dur, context=None)
         assert live_text.strip(), "TinyAsrEngine.transcribe() вернул пустую строку на реальной речи"
     finally:

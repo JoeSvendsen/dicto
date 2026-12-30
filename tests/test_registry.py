@@ -4,11 +4,10 @@ tests/test_registry.py
 12 медиа-расширений.
 """
 
-import os
-import winreg
 from unittest.mock import MagicMock, patch
-import pytest
-from register_context_menu import (
+
+from dicto.constants import CONTEXT_MENU_KEY_NAME, CONTEXT_MENU_LABEL
+from dicto.platform.win32_context_menu import (
     MEDIA_EXTENSIONS,
     get_command_line,
     register_menu,
@@ -54,10 +53,10 @@ def test_register_and_unregister_mock():
         reg_count = register_menu()
         assert reg_count == 12
 
-        sample_key = fr"Software\Classes\SystemFileAssociations\.mp3\shell\WhisperTranscribe"
+        sample_key = fr"Software\Classes\SystemFileAssociations\.mp3\shell\{CONTEXT_MENU_KEY_NAME}"
         assert sample_key in mock_keys
         assert mock_keys[sample_key].get("MultiSelectModel") == "Single"
-        assert mock_keys[sample_key].get("") == "Транскрибировать (Whisper)"
+        assert mock_keys[sample_key].get("") == CONTEXT_MENU_LABEL
 
         unreg_count = unregister_menu()
         assert unreg_count == 12

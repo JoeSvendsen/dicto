@@ -1,13 +1,20 @@
 # Logs
+dicto*.log
+*.log
 whisper-error.log
 whisper-history.log
 
 # Runtime config (auto-created)
+config.json
 whisper-config.json
 
-# Python
+# Python & Packaging
 __pycache__/
 *.pyc
+build/
+dist/
+*.egg-info/
+.pytest_cache/
 
 # IDE
 .vscode/

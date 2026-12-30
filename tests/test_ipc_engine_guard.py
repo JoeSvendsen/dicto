@@ -4,7 +4,7 @@ import threading
 import time
 from unittest.mock import MagicMock
 
-import ipc_server
+from dicto.transcribe import ipc_server
 
 
 def test_ipc_waits_on_condition_exits_before_transcribe_and_releases_on_error(tmp_path, monkeypatch):

@@ -15,9 +15,8 @@ import tempfile
 import threading
 import time
 
-from post_processor import (
+from dicto.postprocess import (
     SmartPostProcessor,
-    DummyPostProcessorBackend,
     create_post_processor,
     DEFAULT_SYSTEM_PROMPT,
     MODEL_REGISTRY,
@@ -27,6 +26,7 @@ from post_processor import (
     clean_speech_stutters,
     apply_project_terms,
 )
+from tests.fakes import DummyPostProcessorBackend
 
 
 class TestSmartPostProcessorGoldenCorpus(unittest.TestCase):
@@ -295,7 +295,7 @@ class TestModelRegistryAndPreflight(unittest.TestCase):
         self.assertTrue(resolved.endswith("qwen2.5-1.5b-instruct-q4_k_m.gguf"))
         self.assertIsNone(resolve_model_path(None))
 
-    @patch("post_processor.get_free_vram_mb")
+    @patch("dicto.postprocess.processor.get_free_vram_mb")
     def test_vram_preflight_fallback(self, mock_vram):
         # Если свободно лишь 1000 МБ VRAM (< 1400 МБ)
         mock_vram.return_value = 1000.0
@@ -311,7 +311,7 @@ class TestModelRegistryAndPreflight(unittest.TestCase):
         self.assertEqual(proc.active_model, "qwen2.5-0.5b")
         self.assertEqual(proc.effective_n_ctx, 4096)
 
-    @patch("post_processor.get_free_vram_mb")
+    @patch("dicto.postprocess.processor.get_free_vram_mb")
     def test_vram_preflight_success(self, mock_vram):
         # Если свободно 2500 МБ VRAM (> 1400 МБ)
         mock_vram.return_value = 2500.0
