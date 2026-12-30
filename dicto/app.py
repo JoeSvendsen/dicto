@@ -12,7 +12,7 @@ from typing import Any, Optional
 import numpy as np
 
 from dicto.asr.manager import EngineManager
-from dicto.audio.capture import apply_tail_fade_and_padding, compute_rms_level
+from dicto.audio.capture import apply_tail_fade_and_padding, compute_rms_level, normalize_speech_level
 from dicto.config import load_config, save_config
 from dicto.constants import (
     APP_NAME,
@@ -82,6 +82,7 @@ class DictoApp:
         self._audio_stream: Any = None
         self._audio_lock = threading.Lock()
         self._audio_chunks: list[np.ndarray] = []
+        self._audio_overflow_count: int = 0
         self._audio_level: float = 0.0
         self._bg_threads: list[threading.Thread] = []
         self._shutdown_lock = threading.Lock()
@@ -138,15 +139,27 @@ class DictoApp:
     def _transcribe_current_audio(self) -> tuple[str, float]:
         with self._audio_lock:
             chunks = list(self._audio_chunks)
+            overflows = self._audio_overflow_count
             self._audio_chunks.clear()
+            self._audio_overflow_count = 0
         if not chunks:
             return "", 0.0
-        sample_rate = int(self.config.get("audio", {}).get("sample_rate", 16000))
+        audio_cfg = self.config.get("audio", {})
+        sample_rate = int(audio_cfg.get("sample_rate", 16000))
         audio_raw = np.concatenate(chunks, axis=0).astype(np.float32).reshape(-1)
         duration = float(len(audio_raw)) / float(sample_rate)
         if duration < 0.3:
             return "", duration
-        padded = apply_tail_fade_and_padding(audio_raw, sample_rate=sample_rate)
+
+        raw_peak = float(np.max(np.abs(audio_raw))) if audio_raw.size else 0.0
+        raw_rms = float(np.sqrt(np.mean(np.square(audio_raw, dtype=np.float32)))) if audio_raw.size else 0.0
+        gain = 1.0
+        if bool(audio_cfg.get("auto_gain", True)):
+            audio_proc, gain = normalize_speech_level(audio_raw)
+        else:
+            audio_proc = audio_raw
+
+        padded = apply_tail_fade_and_padding(audio_proc, sample_rate=sample_rate)
         hallucinations = self.config.get("text_rules", {}).get("hallucination_phrases")
         whisper_cfg = self.config.get("whisper", {})
         context = {
@@ -158,11 +171,25 @@ class DictoApp:
             model = self.state.model
             if model is None:
                 return "", duration
+            eng_name = getattr(model, "name", self.state.active_engine_name or "asr")
             text = model.transcribe(padded, duration=duration, context=context)
-        return (text or "").strip(), duration
+        clean_raw = (text or "").strip()
+        logger.info(
+            "[ASR-RAW:%s] dur=%.1fs peak=%.4f rms=%.4f gain=%.1fx ovf=%d text=%r",
+            eng_name,
+            duration,
+            raw_peak,
+            raw_rms,
+            gain,
+            overflows,
+            clean_raw[:200],
+        )
+        return clean_raw, duration
 
-    def _audio_callback(self, indata, _frames, _time_info, _status) -> None:
-        if self.state.recording:
+    def _audio_callback(self, indata, _frames, _time_info, status) -> None:
+        if status:
+            self._audio_overflow_count += 1
+        if self.state.recording or self.state.is_draining:
             arr = indata.copy()
             with self._audio_lock:
                 self._audio_chunks.append(arr)
@@ -172,16 +199,49 @@ class DictoApp:
         try:
             import sounddevice as sd
 
-            sr = int(self.config.get("audio", {}).get("sample_rate", 16000))
+            audio_cfg = self.config.get("audio", {})
+            sr = int(audio_cfg.get("sample_rate", 16000))
+            device = audio_cfg.get("input_device", None)
             with self._audio_lock:
                 self._audio_chunks.clear()
-            self._audio_stream = sd.InputStream(
-                samplerate=sr,
-                channels=1,
-                dtype="float32",
-                callback=self._audio_callback,
-            )
+                self._audio_overflow_count = 0
+
+            try:
+                self._audio_stream = sd.InputStream(
+                    samplerate=sr,
+                    channels=1,
+                    dtype="float32",
+                    callback=self._audio_callback,
+                    blocksize=512,
+                    latency="low",
+                    device=device,
+                )
+            except Exception as low_err:
+                logger.warning("Low-latency InputStream недоступен (%s); fallback на blocksize=1024.", low_err)
+                self._audio_stream = sd.InputStream(
+                    samplerate=sr,
+                    channels=1,
+                    dtype="float32",
+                    callback=self._audio_callback,
+                    blocksize=1024,
+                    latency=None,
+                    device=device,
+                )
             self._audio_stream.start()
+            try:
+                dev_idx = self._audio_stream.device
+                if isinstance(dev_idx, (tuple, list)):
+                    dev_idx = dev_idx[0]
+                dev_info = sd.query_devices(dev_idx)
+                logger.info(
+                    "Аудиопоток открыт: device=%s (%s), sr=%s, blocksize=%s",
+                    dev_idx,
+                    dev_info.get("name", "?"),
+                    self._audio_stream.samplerate,
+                    self._audio_stream.blocksize,
+                )
+            except Exception:
+                pass
             return True
         except Exception as exc:
             logger.error("Не удалось открыть микрофон: %s", exc)
@@ -281,6 +341,8 @@ class DictoApp:
             self.state.recording = False
             self.state.is_draining = True
         self._stop_audio_stream()
+        with self.state.recording_lock:
+            self.state.is_draining = False
         self.platform.play_cue(SoundCue.RECORD_STOP)
 
         def _worker() -> None:

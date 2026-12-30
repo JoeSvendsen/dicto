@@ -1,10 +1,33 @@
-"""Акустическая подготовка аудиопотока (fade-out, tail padding, RMS-уровень)."""
+"""Акустическая подготовка аудиопотока (нормализация, fade-out, tail padding, RMS-уровень)."""
 
 from __future__ import annotations
 
 import numpy as np
 
 from dicto.constants import TINYASR_SAMPLE_RATE
+
+
+def normalize_speech_level(
+    audio_raw: np.ndarray,
+    *,
+    target_peak: float = 0.5,
+    min_speech_peak: float = 0.003,
+    max_gain: float = 20.0,
+) -> tuple[np.ndarray, float]:
+    """Удаляет DC-смещение и мягко усиливает тихую речь, не поднимая пустой фоновый шум."""
+    if audio_raw is None or len(audio_raw) == 0:
+        return np.zeros(0, dtype=np.float32), 1.0
+
+    audio = np.asarray(audio_raw, dtype=np.float32).reshape(-1).copy()
+    audio -= float(np.mean(audio))
+    peak = float(np.max(np.abs(audio)))
+
+    if peak < min_speech_peak or peak >= target_peak:
+        return audio, 1.0
+
+    gain = min(float(max_gain), float(target_peak) / peak)
+    normalized = np.clip(audio * gain, -0.98, 0.98).astype(np.float32)
+    return normalized, gain
 
 
 def apply_tail_fade_and_padding(

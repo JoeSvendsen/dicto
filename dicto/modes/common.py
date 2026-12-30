@@ -69,7 +69,10 @@ def process_dictation_text(
 
     pp = state.post_processor
     if pp is not None and getattr(pp, "enabled", False) and getattr(pp, "is_ready", False):
-        return pp.process(raw_text)
+        processed = pp.process(raw_text)
+        if processed != raw_text:
+            logger.info("[POST-PROC] %r -> %r", raw_text[:160], processed[:160])
+        return processed
     return apply_rules_pipeline(raw_text, text_rules_config=text_rules, short_text_max_words=short_max)
 
 

@@ -5,6 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
+
+from dicto.audio.capture import normalize_speech_level
 from dicto.logging_setup import get_recent_logs, get_today_stats
 from dicto.modes.common import (
     DEFAULT_CLIPBOARD_RESTORE_DELAY_SEC,
@@ -122,3 +125,26 @@ def test_dashboard_geometry_bottom_right_above_tray():
     assert xc == 0
     assert yc == 0
     assert ys == 20
+
+
+def test_normalize_speech_level_boosts_quiet_speech_and_ignores_silence():
+    # Тишина / фоновый шум ниже порога не усиливаются
+    silence = np.full(1600, 0.0002, dtype=np.float32)
+    out_s, gain_s = normalize_speech_level(silence)
+    assert gain_s == 1.0
+    assert float(np.max(np.abs(out_s))) < 0.001
+
+    # Тихая речь (peak=0.01 с DC-смещением) усиливается до target_peak=0.5 (ограничено max_gain=20)
+    t = np.linspace(0, 1, 1600, dtype=np.float32)
+    quiet = 0.01 * np.sin(2 * np.pi * 10 * t) + 0.05  # DC offset 0.05
+    out_q, gain_q = normalize_speech_level(quiet)
+    assert gain_q == 20.0
+    assert abs(float(np.mean(out_q))) < 1e-4
+    assert 0.18 <= float(np.max(np.abs(out_q))) <= 0.22
+
+    # Нормально громкая речь (peak=0.6 >= 0.5) не трогается
+    loud = 0.6 * np.sin(2 * np.pi * 10 * t)
+    out_l, gain_l = normalize_speech_level(loud)
+    assert gain_l == 1.0
+    assert 0.59 <= float(np.max(np.abs(out_l))) <= 0.61
+

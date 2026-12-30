@@ -76,6 +76,8 @@ def default_config() -> dict[str, Any]:
         },
         "audio": {
             "sample_rate": TINYASR_SAMPLE_RATE,
+            "input_device": None,
+            "auto_gain": True,
             "short_text_max_words": 3,
             "pause_period_threshold": 0.4,
         },
