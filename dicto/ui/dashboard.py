@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import time
 import tkinter as tk
 from typing import Any, Callable, Optional
 
@@ -151,6 +152,8 @@ class DashboardWindow:
         self._on_add_vocabulary_term = on_add_vocabulary_term
         self.window: Optional[tk.Toplevel] = None
         self._anim_after_id: Optional[str] = None
+        self._allow_blur_close: bool = False
+        self._closed_at: float = 0.0
 
     @property
     def is_visible(self) -> bool:
@@ -165,9 +168,14 @@ class DashboardWindow:
         if self.is_visible:
             self.close()
         else:
+            # Защита от мгновенного повторного открытия при клике на иконку трея,
+            # когда панель только что закрылась по потере фокуса (FocusOut)
+            if (time.monotonic() - self._closed_at) < 0.25:
+                return
             self.show()
 
     def close(self) -> None:
+        self._allow_blur_close = False
         if self._anim_after_id is not None:
             try:
                 self.master.after_cancel(self._anim_after_id)
@@ -175,6 +183,7 @@ class DashboardWindow:
                 pass
             self._anim_after_id = None
         if self.window is not None:
+            self._closed_at = time.monotonic()
             try:
                 self.window.destroy()
             except Exception:
@@ -759,3 +768,32 @@ class DashboardWindow:
         )
         win.geometry(f"{win_w}x{win_h}+{x}+{y_start}")
         self._animate_in(win, x, win_w, win_h, y_end, y_start, 0)
+
+        # Автозакрытие по клику вне панели (FocusOut) и по Escape
+        self._allow_blur_close = False
+
+        def _arm_blur_close() -> None:
+            if self.window is not win:
+                return
+            try:
+                if win.winfo_exists():
+                    win.focus_force()
+                    self._allow_blur_close = True
+            except Exception:
+                pass
+
+        def _check_focus_lost() -> None:
+            if not self._allow_blur_close or self.window is not win:
+                return
+            try:
+                if not win.winfo_exists():
+                    return
+                focused = win.focus_get()
+                if focused is None or focused.winfo_toplevel() != win:
+                    self.close()
+            except Exception:
+                pass
+
+        win.bind("<Escape>", lambda _e: self.close())
+        win.bind("<FocusOut>", lambda _e: win.after(60, _check_focus_lost))
+        win.after(220, _arm_blur_close)
