@@ -7,6 +7,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 import winreg
 import winsound
@@ -282,12 +283,20 @@ class Win32Platform(PlatformAdapter):
             from dicto.audio.sounds import get_cue_wav_bytes
 
             wav_bytes = get_cue_wav_bytes(cue)
-            # Стартовые звуки записи воспроизводим синхронно (~50 мс), чтобы они не попали в микрофон
-            is_sync = cue in (SoundCue.RECORD_START, SoundCue.VOICE_EDIT_START, SoundCue.AI_LOOKUP_START)
             flags = winsound.SND_MEMORY | winsound.SND_NODEFAULT
-            if not is_sync:
-                flags |= winsound.SND_ASYNC
-            winsound.PlaySound(wav_bytes, flags)
+            # Стартовые звуки воспроизводим синхронно (~100 мс), чтобы они не попали в микрофон;
+            # остальные — в отдельном потоке, т.к. Windows запрещает SND_MEMORY | SND_ASYNC.
+            is_sync = cue in (SoundCue.RECORD_START, SoundCue.VOICE_EDIT_START, SoundCue.AI_LOOKUP_START)
+            if is_sync:
+                winsound.PlaySound(wav_bytes, flags)
+            else:
+                def _play() -> None:
+                    try:
+                        winsound.PlaySound(wav_bytes, flags)
+                    except Exception as err:
+                        logger.debug("Ошибка фонового воспроизведения %s: %s", cue, err)
+
+                threading.Thread(target=_play, daemon=True, name=f"dicto-cue-{cue.value}").start()
         except Exception as exc:
             logger.debug("Не удалось воспроизвести сигнал %s: %s", cue, exc)
 
