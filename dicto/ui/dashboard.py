@@ -130,6 +130,8 @@ class DashboardWindow:
         is_switching_engine: Optional[Callable[[], bool]] = None,
         on_toggle_slm: Optional[Callable[[], None]] = None,
         on_restart: Optional[Callable[[], None]] = None,
+        get_vocabulary_count: Optional[Callable[[], int]] = None,
+        on_add_vocabulary_term: Optional[Callable[[str], int]] = None,
     ):
         self.master = master
         self._get_active_engine = get_active_engine
@@ -145,6 +147,8 @@ class DashboardWindow:
         self._is_switching_engine = is_switching_engine
         self._on_toggle_slm = on_toggle_slm
         self._on_restart = on_restart
+        self._get_vocabulary_count = get_vocabulary_count
+        self._on_add_vocabulary_term = on_add_vocabulary_term
         self.window: Optional[tk.Toplevel] = None
         self._anim_after_id: Optional[str] = None
 
@@ -604,6 +608,82 @@ class DashboardWindow:
             btn_slm.bind("<Button-1>", lambda _e: self._on_toggle_slm())
             btn_slm.bind("<Enter>", lambda _e, b=btn_slm, h=slm_hover: b.configure(bg=h))
             btn_slm.bind("<Leave>", lambda _e, b=btn_slm, c=slm_bg: b.configure(bg=c))
+
+        # -- Быстрое пополнение личного словаря (без перезапуска) --
+        if self._on_add_vocabulary_term is not None:
+            vocab_hdr = tk.Frame(main, bg=self.BG)
+            vocab_hdr.pack(fill="x", pady=(0, 4))
+            vocab_cnt = int(self._get_vocabulary_count()) if self._get_vocabulary_count is not None else 0
+            lbl_vocab_title = tk.Label(
+                vocab_hdr,
+                text=f"ЛИЧНЫЙ СЛОВАРЬ ({vocab_cnt})",
+                font=("Segoe UI", 8, "bold"),
+                fg=self.TEXT3,
+                bg=self.BG,
+            )
+            lbl_vocab_title.pack(side="left")
+            lbl_vocab_status = tk.Label(
+                vocab_hdr,
+                text="термины через запятую",
+                font=("Segoe UI", 7),
+                fg=self.TEXT3,
+                bg=self.BG,
+            )
+            lbl_vocab_status.pack(side="right")
+
+            vocab_row = tk.Frame(main, bg=self.BG)
+            vocab_row.pack(fill="x", pady=(0, 10))
+
+            vocab_entry = tk.Entry(
+                vocab_row,
+                font=("Segoe UI", 9),
+                bg=self.CARD,
+                fg=self.TEXT,
+                insertbackground=self.ACCENT,
+                relief=tk.FLAT,
+                highlightthickness=1,
+                highlightbackground=self.BORDER,
+                highlightcolor=self.ACCENT,
+            )
+            vocab_entry.pack(side="left", expand=True, fill="x", ipady=4, padx=(0, 6))
+
+            def _submit_vocab(_e=None) -> None:
+                raw = vocab_entry.get().strip()
+                if not raw or self._on_add_vocabulary_term is None:
+                    return
+                added = self._on_add_vocabulary_term(raw)
+                vocab_entry.delete(0, tk.END)
+                new_cnt = int(self._get_vocabulary_count()) if self._get_vocabulary_count is not None else vocab_cnt
+                lbl_vocab_title.configure(text=f"ЛИЧНЫЙ СЛОВАРЬ ({new_cnt})")
+                if added > 0:
+                    lbl_vocab_status.configure(text=f"✓ Добавлено: {added}", fg=self.GREEN)
+                else:
+                    lbl_vocab_status.configure(text="Уже есть в словаре", fg=self.AMBER)
+                try:
+                    win.after(
+                        1500,
+                        lambda: lbl_vocab_status.configure(text="термины через запятую", fg=self.TEXT3)
+                        if lbl_vocab_status.winfo_exists()
+                        else None,
+                    )
+                except Exception:
+                    pass
+
+            vocab_entry.bind("<Return>", _submit_vocab)
+            btn_add_vocab = tk.Label(
+                vocab_row,
+                text="+ В словарь",
+                font=("Segoe UI Semibold", 8),
+                fg=self.ACCENT,
+                bg=self.CYAN_BG,
+                padx=10,
+                pady=5,
+                cursor="hand2",
+            )
+            btn_add_vocab.pack(side="right")
+            btn_add_vocab.bind("<Button-1>", _submit_vocab)
+            btn_add_vocab.bind("<Enter>", lambda _e: btn_add_vocab.configure(bg="#123b57"))
+            btn_add_vocab.bind("<Leave>", lambda _e: btn_add_vocab.configure(bg=self.CYAN_BG))
 
         # -- Нижние кнопки действий --
         btns = tk.Frame(main, bg=self.BG)

@@ -80,7 +80,7 @@ class SmartPostProcessor:
         self.max_tokens = max_tokens
         self.config = config or {}
         cfg_prompt = self.config.get("system_prompt")
-        base_prompt = system_prompt or (cfg_prompt if cfg_prompt else DEFAULT_SYSTEM_PROMPT)
+        self._base_system_prompt = system_prompt or (cfg_prompt if cfg_prompt else DEFAULT_SYSTEM_PROMPT)
         vocab = self.config.get("vocabulary")
         if isinstance(vocab, str):
             vocab = [part.strip() for part in vocab.split(",") if part.strip()]
@@ -93,7 +93,7 @@ class SmartPostProcessor:
                     seen_vocab.add(term.lower())
                     deduped_vocab.append(term)
         self.vocabulary: list[str] = deduped_vocab
-        self.system_prompt = build_system_prompt(base_prompt, self.vocabulary)
+        self.system_prompt = build_system_prompt(self._base_system_prompt, self.vocabulary)
         self.min_overlap_ratio = min_overlap_ratio
         self.device = str(self.config.get("device", "auto"))
         self.n_threads = self.config.get("n_threads", None)
@@ -251,16 +251,41 @@ class SmartPostProcessor:
     def calculate_max_tokens(self, word_count: int) -> int:
         return min(self.max_tokens, max(64, int(word_count * 3.5) + 40))
 
-    def _build_prompt(self, raw_text: str) -> str:
+    def add_vocabulary_term(self, term: str) -> bool:
+        """Мгновенно добавляет термин в словарь и пересобирает системный промпт без перезапуска."""
+        clean = str(term or "").strip()
+        if not clean:
+            return False
+        if any(existing.lower() == clean.lower() for existing in self.vocabulary):
+            return False
+        self.vocabulary.append(clean)
+        self.system_prompt = build_system_prompt(self._base_system_prompt, self.vocabulary)
+        return True
+
+    def _build_prompt(self, raw_text: str, recent_context: Optional[list[str]] = None) -> str:
+        ctx_block = ""
+        if recent_context:
+            lines = "\n".join(f"- {p}" for p in recent_context if p and p.strip())
+            if lines:
+                ctx_block = (
+                    "Предыдущие фразы (ТОЛЬКО для понимания темы и терминов, НЕ повторяй их в ответе):\n"
+                    f"{lines}\n\n"
+                )
         return (
             f"<|im_start|>system\n{self.system_prompt}<|im_end|>\n"
             f"<|im_start|>user\n"
+            f"{ctx_block}"
             f'Исходная речь: "{raw_text}"\n'
             f"Исправленный вариант:<|im_end|>\n"
             f"<|im_start|>assistant\n"
         )
 
-    def process(self, raw_text: str, audio_duration: float = 0.0) -> str:
+    def process(
+        self,
+        raw_text: str,
+        audio_duration: float = 0.0,
+        recent_context: Optional[list[str]] = None,
+    ) -> str:
         if not raw_text or not raw_text.strip():
             return apply_question_guard(raw_text)
 
@@ -282,7 +307,7 @@ class SmartPostProcessor:
             if not self._check_vram_guard():
                 return self._apply_det_rules(raw_text)
 
-            prompt = self._build_prompt(text_clean)
+            prompt = self._build_prompt(text_clean, recent_context=recent_context)
             effective_max_tokens = self.calculate_max_tokens(len(words))
             candidate = self.backend.generate(prompt, max_tokens=effective_max_tokens, temperature=self.temperature)
             candidate = candidate.strip().strip('"').strip("'")

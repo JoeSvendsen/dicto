@@ -58,6 +58,7 @@ def process_dictation_text(
     raw_text: str,
     state: AppState,
     config: Optional[dict[str, Any]] = None,
+    recent_context: Optional[list[str]] = None,
 ) -> str:
     """Прогоняет распознанный текст через SLM (если готова) или правила (Lite/fallback)."""
     if not raw_text:
@@ -69,7 +70,10 @@ def process_dictation_text(
 
     pp = state.post_processor
     if pp is not None and getattr(pp, "enabled", False) and getattr(pp, "is_ready", False):
-        processed = pp.process(raw_text)
+        try:
+            processed = pp.process(raw_text, recent_context=recent_context)
+        except TypeError:
+            processed = pp.process(raw_text)
         if processed != raw_text:
             logger.info("[POST-PROC] %r -> %r", raw_text[:160], processed[:160])
         return processed

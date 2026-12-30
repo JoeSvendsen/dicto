@@ -276,27 +276,18 @@ class Win32Platform(PlatformAdapter):
             time.sleep(max(0.005, poll_interval_sec))
         return None
 
-    # 3. Звуковые сигналы
+    # 3. Звуковые сигналы (мягкий профиль Velvet Tap из памяти, без системного писка)
     def play_cue(self, cue: SoundCue) -> None:
         try:
-            if cue == SoundCue.RECORD_START:
-                winsound.Beep(700, 60)
-            elif cue == SoundCue.RECORD_STOP:
-                winsound.Beep(1050, 80)
-            elif cue == SoundCue.VOICE_EDIT_START:
-                winsound.Beep(650, 50)
-                winsound.Beep(920, 60)
-            elif cue == SoundCue.AI_LOOKUP_START:
-                winsound.Beep(520, 50)
-                winsound.Beep(780, 60)
-            elif cue == SoundCue.READY:
-                winsound.Beep(880, 60)
-            elif cue == SoundCue.SUCCESS:
-                winsound.MessageBeep(winsound.MB_ICONASTERISK)
-            elif cue == SoundCue.WARNING:
-                winsound.Beep(300, 200)
-            elif cue == SoundCue.ERROR:
-                winsound.Beep(250, 300)
+            from dicto.audio.sounds import get_cue_wav_bytes
+
+            wav_bytes = get_cue_wav_bytes(cue)
+            # Стартовые звуки записи воспроизводим синхронно (~50 мс), чтобы они не попали в микрофон
+            is_sync = cue in (SoundCue.RECORD_START, SoundCue.VOICE_EDIT_START, SoundCue.AI_LOOKUP_START)
+            flags = winsound.SND_MEMORY | winsound.SND_NODEFAULT
+            if not is_sync:
+                flags |= winsound.SND_ASYNC
+            winsound.PlaySound(wav_bytes, flags)
         except Exception as exc:
             logger.debug("Не удалось воспроизвести сигнал %s: %s", cue, exc)
 
@@ -382,6 +373,19 @@ class Win32Platform(PlatformAdapter):
         except Exception as exc:
             logger.debug("get_foreground_window failed: %s", exc)
             return 0
+
+    def get_window_title(self, hwnd: int) -> str:
+        if not hwnd or hwnd <= 0:
+            return ""
+        try:
+            if win32gui is not None:
+                return str(win32gui.GetWindowText(hwnd) or "").strip()
+            buf = ctypes.create_unicode_buffer(256)
+            length = self._user32.GetWindowTextW(hwnd, buf, len(buf))
+            return buf.value[:length].strip() if length > 0 else ""
+        except Exception as exc:
+            logger.debug("get_window_title(%s) failed: %s", hwnd, exc)
+            return ""
 
     def is_window_valid(self, hwnd: int) -> bool:
         if not hwnd or hwnd <= 0:

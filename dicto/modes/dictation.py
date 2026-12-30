@@ -41,15 +41,18 @@ def complete_dictation(
     try:
         if not raw_text or not raw_text.strip():
             return None
-        final_text = process_dictation_text(raw_text, state, config=config)
         with state.recording_lock:
             target_hwnd = state.target_window
+        window_title = platform.get_window_title(target_hwnd) if hasattr(platform, "get_window_title") else ""
+        recent_context = state.get_recent_context(target_hwnd, window_title)
+        final_text = process_dictation_text(raw_text, state, config=config, recent_context=recent_context)
         paste_text_with_snapshot(
             final_text,
             target_hwnd=target_hwnd,
             platform=platform,
             restore_delay_sec=resolve_restore_delay_sec(config),
         )
+        state.record_context_phrase(target_hwnd, window_title, final_text)
         if on_history is not None:
             on_history(final_text, duration, "DICTATION")
         return final_text

@@ -161,3 +161,53 @@ def test_build_system_prompt_injects_deduped_vocabulary():
     assert prompt.count("Dicto") == 1
 
 
+def test_velvet_tap_sound_cues_generate_valid_wav():
+    from dicto.audio.sounds import get_cue_wav_bytes
+    from dicto.platform import SoundCue
+
+    for cue in SoundCue:
+        wav = get_cue_wav_bytes(cue)
+        assert wav[:4] == b"RIFF"
+        assert wav[8:12] == b"WAVE"
+        assert len(wav) > 1000
+
+
+def test_context_memory_resets_on_window_change_title_change_and_ttl():
+    from dicto.state import AppState
+
+    st = AppState()
+    st.record_context_phrase(100, "main.py - VS Code", "Первая фраза", now=10.0)
+    st.record_context_phrase(100, "main.py - VS Code", "Вторая фраза", now=20.0)
+    st.record_context_phrase(100, "main.py - VS Code", "Третья фраза", now=30.0)
+
+    # Хранятся только 2 последние фразы
+    assert st.get_recent_context(100, "main.py - VS Code", now=40.0) == ["Вторая фраза", "Третья фраза"]
+
+    # Смена заголовка (например, другая вкладка) мгновенно сбрасывает контекст
+    assert st.get_recent_context(100, "README.md - VS Code", now=45.0) == []
+
+    # Смена окна (hwnd) сбрасывает контекст
+    st.record_context_phrase(100, "Chat A", "Привет", now=50.0)
+    assert st.get_recent_context(200, "Chat B", now=55.0) == []
+
+    # Истечение TTL (> 90 сек) очищает устаревшие фразы
+    st.record_context_phrase(200, "Chat B", "Свежая мысль", now=100.0)
+    assert st.get_recent_context(200, "Chat B", now=150.0) == ["Свежая мысль"]
+    assert st.get_recent_context(200, "Chat B", now=200.0) == []
+
+
+def test_post_processor_live_vocabulary_and_context_prompt():
+    from dicto.postprocess.processor import SmartPostProcessor
+
+    pp = SmartPostProcessor(backend=None, enabled=False, mode="rules_only", config={"vocabulary": ["Dicto"]})
+    assert pp.add_vocabulary_term("FastAPI") is True
+    assert pp.add_vocabulary_term("fastapi") is False  # дубль
+    assert "FastAPI" in pp.system_prompt
+
+    prompt = pp._build_prompt("Запустим сервер.", recent_context=["Настраиваем FastAPI бэкенд."])
+    assert "Предыдущие фразы" in prompt
+    assert "Настраиваем FastAPI бэкенд." in prompt
+    assert 'Исходная речь: "Запустим сервер."' in prompt
+
+
+

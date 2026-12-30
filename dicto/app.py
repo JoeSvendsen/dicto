@@ -283,6 +283,45 @@ class DictoApp:
             "model": str(pp_cfg.get("model", "qwen2.5-1.5b")),
         }
 
+    def _get_vocabulary_count(self) -> int:
+        vocab = self.config.get("text_rules", {}).get("vocabulary", [])
+        return len(vocab) if isinstance(vocab, list) else 0
+
+    def _on_add_vocabulary_term(self, raw_terms: str) -> int:
+        """Добавляет термины в config.json, whisper.initial_prompt и Qwen на лету без перезапуска."""
+        parts = [p.strip() for p in str(raw_terms or "").split(",") if p.strip()]
+        if not parts:
+            return 0
+        tr_cfg = self.config.setdefault("text_rules", {})
+        vocab = tr_cfg.setdefault("vocabulary", [])
+        if not isinstance(vocab, list):
+            vocab = []
+            tr_cfg["vocabulary"] = vocab
+
+        existing_lower = {str(x).strip().lower() for x in vocab}
+        w_cfg = self.config.setdefault("whisper", {})
+        prompt_parts = [p.strip() for p in str(w_cfg.get("initial_prompt") or "").split(",") if p.strip()]
+        prompt_lower = {p.lower() for p in prompt_parts}
+
+        added = 0
+        for term in parts:
+            key = term.lower()
+            if key not in existing_lower:
+                vocab.append(term)
+                existing_lower.add(key)
+                added += 1
+            if key not in prompt_lower:
+                prompt_parts.append(term)
+                prompt_lower.add(key)
+            if self.post_processor is not None and hasattr(self.post_processor, "add_vocabulary_term"):
+                self.post_processor.add_vocabulary_term(term)
+
+        if added > 0:
+            w_cfg["initial_prompt"] = ", ".join(prompt_parts)
+            save_config(self.data_dir, self.config, target_path=self.config_path)
+            logger.info("Личный словарь пополнен (+%d): %s", added, ", ".join(parts))
+        return added
+
     def _on_toggle_slm(self) -> None:
         pp_cfg = self.config.setdefault("post_processor", {})
         curr_model = str(pp_cfg.get("model", "qwen2.5-1.5b")).lower()
@@ -537,6 +576,8 @@ class DictoApp:
                         is_switching_engine=lambda: self.state.is_switching_engine,
                         on_toggle_slm=self._on_toggle_slm,
                         on_restart=self._on_restart,
+                        get_vocabulary_count=self._get_vocabulary_count,
+                        on_add_vocabulary_term=self._on_add_vocabulary_term,
                     )
                 self._dashboard.toggle()
 

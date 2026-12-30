@@ -146,6 +146,10 @@ class PlatformAdapter(ABC):
     @abstractmethod
     def get_foreground_window(self) -> int: ...
 
+    def get_window_title(self, hwnd: int) -> str:
+        """Возвращает заголовок окна по идентификатору (по умолчанию пустая строка)."""
+        return ""
+
     @abstractmethod
     def set_foreground_window(self, hwnd: int) -> bool: ...
 
