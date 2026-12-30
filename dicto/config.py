@@ -110,6 +110,7 @@ def default_config() -> dict[str, Any]:
         },
         "ui": {
             "language": "auto",
+            "live_glass": True,
             "calm_mode": False,
             "debug_transcription": False,
         },

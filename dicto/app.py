@@ -609,6 +609,7 @@ class DictoApp:
                         on_add_vocabulary_term=self._on_add_vocabulary_term,
                         get_ui_language=self._get_ui_language,
                         on_select_ui_language=self._on_select_ui_language,
+                        get_live_glass=lambda: bool(self.config.get("ui", {}).get("live_glass", True)),
                     )
                 self._dashboard.toggle()
 

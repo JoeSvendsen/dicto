@@ -113,6 +113,9 @@ def _bind_win32_types(kernel32: Any, user32: Any) -> None:
         wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT
     ]
     user32.SetWindowPos.restype = wintypes.BOOL
+    if hasattr(user32, "SetWindowDisplayAffinity"):
+        user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
     user32.MonitorFromPoint.argtypes = [_POINT, wintypes.DWORD]
     user32.MonitorFromPoint.restype = wintypes.HANDLE
     user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MONITORINFO)]
@@ -488,11 +491,15 @@ class Win32Platform(PlatformAdapter):
         dark_titlebar: bool = False,
         liquid_glass: bool = False,
         border_color: Optional[int] = None,
+        exclude_from_capture: bool = False,
     ) -> None:
         if not hwnd or hwnd <= 0:
             return
         try:
             root_hwnd = self._user32.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT
+            if exclude_from_capture and hasattr(self._user32, "SetWindowDisplayAffinity"):
+                # WDA_EXCLUDEFROMCAPTURE (0x11): окно видно пользователю, но прозрачно для захвата экрана
+                self._user32.SetWindowDisplayAffinity(root_hwnd, 0x00000011)
             if liquid_glass or dark_titlebar or border_color is not None:
                 dwmapi = getattr(ctypes.windll, "dwmapi", None)
                 if dwmapi is not None:

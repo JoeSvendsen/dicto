@@ -13,8 +13,8 @@ from dicto.constants import APP_NAME
 from dicto.i18n import SUPPORTED_UI_LANGUAGES, t
 from dicto.platform import PlatformAdapter, Rect
 from dicto.ui.liquid_glass import (
+    build_cards_overlay,
     capture_screen_region,
-    draw_glass_card,
     render_liquid_glass_panel,
 )
 
@@ -132,6 +132,7 @@ class DashboardWindow:
         on_add_vocabulary_term: Optional[Callable[[str], int]] = None,
         get_ui_language: Optional[Callable[[], str]] = None,
         on_select_ui_language: Optional[Callable[[str], None]] = None,
+        get_live_glass: Optional[Callable[[], bool]] = None,
     ):
         self.master = master
         self._get_active_engine = get_active_engine
@@ -151,15 +152,19 @@ class DashboardWindow:
         self._on_add_vocabulary_term = on_add_vocabulary_term
         self._get_ui_language = get_ui_language
         self._on_select_ui_language = on_select_ui_language
+        self._get_live_glass = get_live_glass
 
         self.window: Optional[tk.Toplevel] = None
         self._anim_after_id: Optional[str] = None
+        self._live_after_id: Optional[str] = None
         self._allow_blur_close: bool = False
         self._closed_at: float = 0.0
         self._bg_photo: Optional[ImageTk.PhotoImage] = None
         self._bg_item_id: Optional[int] = None
         self._canvas: Optional[tk.Canvas] = None
         self._card_specs: list[tuple[tuple[int, int, int, int], int, tuple[int, int, int, int], tuple[int, int, int, int]]] = []
+        self._cards_overlay: Optional[tuple[Any, Any]] = None
+        self._last_shot_sig: Optional[bytes] = None
         self._win_w: int = self.WIDTH
         self._win_h: int = 560
 
@@ -189,12 +194,14 @@ class DashboardWindow:
 
     def close(self) -> None:
         self._allow_blur_close = False
-        if self._anim_after_id is not None:
-            try:
-                self.master.after_cancel(self._anim_after_id)
-            except Exception:
-                pass
-            self._anim_after_id = None
+        for attr in ("_anim_after_id", "_live_after_id"):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.master.after_cancel(aid)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         if self.window is not None:
             self._closed_at = time.monotonic()
             try:
@@ -205,6 +212,7 @@ class DashboardWindow:
         self._canvas = None
         self._bg_photo = None
         self._bg_item_id = None
+        self._last_shot_sig = None
 
     def _copy_text(self, text: str) -> None:
         if not text:
@@ -223,8 +231,30 @@ class DashboardWindow:
         self._closed_at = 0.0
         self.show()
 
-    def _render_backdrop_for_rect(self, x: int, y: int, w: int, h: int) -> ImageTk.PhotoImage:
+    def _is_live_glass_enabled(self) -> bool:
+        if self._get_live_glass is not None:
+            return bool(self._get_live_glass())
+        return True
+
+    def _render_backdrop_for_rect(
+        self,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        *,
+        skip_if_unchanged: bool = False,
+    ) -> Optional[ImageTk.PhotoImage]:
         shot = capture_screen_region(x, y, w, h)
+        if skip_if_unchanged and shot is not None:
+            # Быстрая сигнатура кадра (уменьшенная 32x32) — 0% перерисовки, если фон не двигался
+            sig = shot.resize((32, 32)).tobytes()
+            if sig == self._last_shot_sig:
+                return None
+            self._last_shot_sig = sig
+        elif shot is not None:
+            self._last_shot_sig = shot.resize((32, 32)).tobytes()
+
         img = render_liquid_glass_panel(
             shot,
             w,
@@ -237,10 +267,30 @@ class DashboardWindow:
             tint_rgb=(12, 16, 30),
             tint_alpha=0.55,
             outer_bg_rgb=self.KEY_COLOR_RGB,
+            cards_overlay=self._cards_overlay,
         )
-        for box, rad, fill_rgba, out_rgba in self._card_specs:
-            img = draw_glass_card(img, box, radius=rad, fill_rgba=fill_rgba, outline_rgba=out_rgba)
         return ImageTk.PhotoImage(img)
+
+    def _live_glass_tick(self, win: tk.Toplevel) -> None:
+        if self.window is not win:
+            self._live_after_id = None
+            return
+        try:
+            if not win.winfo_exists():
+                self._live_after_id = None
+                return
+            cv = self._canvas
+            if cv is not None and self._bg_item_id is not None:
+                nx, ny = win.winfo_x(), win.winfo_y()
+                photo = self._render_backdrop_for_rect(
+                    nx, ny, self._win_w, self._win_h, skip_if_unchanged=True
+                )
+                if photo is not None:
+                    self._bg_photo = photo
+                    cv.itemconfigure(self._bg_item_id, image=photo)
+            self._live_after_id = self.master.after(90, self._live_glass_tick, win)
+        except Exception:
+            self._live_after_id = None
 
     def _refresh_backdrop_at_current_pos(self) -> None:
         win = self.window
@@ -251,13 +301,20 @@ class DashboardWindow:
             if not win.winfo_exists():
                 return
             nx, ny = win.winfo_x(), win.winfo_y()
+            if self._is_live_glass_enabled():
+                photo = self._render_backdrop_for_rect(nx, ny, self._win_w, self._win_h, skip_if_unchanged=False)
+                if photo is not None:
+                    self._bg_photo = photo
+                    cv.itemconfigure(self._bg_item_id, image=photo)
+                return
             prev_blur = self._allow_blur_close
             self._allow_blur_close = False
             win.withdraw()
             win.update_idletasks()
-            photo = self._render_backdrop_for_rect(nx, ny, self._win_w, self._win_h)
-            self._bg_photo = photo
-            cv.itemconfigure(self._bg_item_id, image=photo)
+            photo = self._render_backdrop_for_rect(nx, ny, self._win_w, self._win_h, skip_if_unchanged=False)
+            if photo is not None:
+                self._bg_photo = photo
+                cv.itemconfigure(self._bg_item_id, image=photo)
             win.deiconify()
             win.focus_force()
             self._allow_blur_close = prev_blur
@@ -436,8 +493,12 @@ class DashboardWindow:
         for idx, b in enumerate(action_boxes):
             self._card_specs.append((b, 8, action_specs[idx][2], action_specs[idx][3]))
 
+        # Предрендерим все стеклянные подложки в один RGBA-слой для быстрого живого блендинга
+        self._cards_overlay = build_cards_overlay(w, h, self._card_specs)
+        self._last_shot_sig = None
+
         # Рендерим оптический Liquid Glass фон ДО показа окна (чтобы не захватить само окно)
-        photo = self._render_backdrop_for_rect(x, y_end, w, h)
+        photo = self._render_backdrop_for_rect(x, y_end, w, h, skip_if_unchanged=False)
         self._bg_photo = photo
 
         win = tk.Toplevel(self.master)
@@ -732,7 +793,19 @@ class DashboardWindow:
 
         # -- Позиционирование и плавная анимация --
         win.geometry(f"{w}x{h}+{x}+{y_start}")
+        win.update_idletasks()
+        if self._platform is not None and self._is_live_glass_enabled():
+            try:
+                self._platform.apply_window_chrome(
+                    win.winfo_id(),
+                    topmost=True,
+                    exclude_from_capture=True,
+                )
+            except Exception:
+                pass
         self._animate_in(win, x, w, h, y_end, y_start, 0)
+        if self._is_live_glass_enabled():
+            self._live_after_id = self.master.after(200, self._live_glass_tick, win)
 
         # -- Автозакрытие по клику вне панели и по Escape --
         self._allow_blur_close = False

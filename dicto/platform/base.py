@@ -176,6 +176,7 @@ class PlatformAdapter(ABC):
         dark_titlebar: bool = False,
         liquid_glass: bool = False,
         border_color: Optional[int] = None,
+        exclude_from_capture: bool = False,
     ) -> None: ...
 
     # 8. Среда выполнения и нативные библиотеки

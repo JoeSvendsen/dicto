@@ -73,6 +73,7 @@
   },
   "ui": {
     "language": "auto",
+    "live_glass": true,
     "calm_mode": false,
     "debug_transcription": false
   }
