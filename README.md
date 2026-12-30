@@ -21,6 +21,11 @@ Select any text in any app or interface, press `Ctrl+Alt+T`, and ask to explain 
 
 ![Dicto AI Lookup Demo](assets/demo-ai-lookup.gif)
 
+### 4. Optical Liquid Glass Dashboard (`EN / RU / ES`)
+Click the system tray icon to open the floating Liquid Glass Dashboard with real-time edge refraction, today's stats, click-to-copy history, live personal vocabulary (`+ Add` without restart), engine switchers, and instant `EN / RU / ES` UI switching.
+
+![Dicto Liquid Glass Dashboard](assets/dashboard-preview.png)
+
 ## Features
 
 - **Dictation (`Ctrl+Alt+D`):** Speak, release/stop, text appears in the active window with safe clipboard snapshot & restore and Focus Guard.
@@ -30,6 +35,9 @@ Select any text in any app or interface, press `Ctrl+Alt+T`, and ask to explain 
 - **Two clean ASR engines:**
   - **TinyASR (default):** Ultra-light CPU engine (~41 MB total with Silero VAD, `en-ru-uk`). Instant startup, no GPU required.
   - **Whisper (`large-v3-turbo`):** High-accuracy multilingual engine (CUDA `int8_float16` or CPU `int8` fallback). Legacy `small` and `base` models were intentionally removed because TinyASR outperforms them on CPU.
+- **Optical Liquid Glass Dashboard & Multilingual UI (`EN / RU / ES`):** Frameless tray popup with edge-refracted frosted glass, auto-close on click outside, click-to-copy history, today's stats, and instant UI language switching.
+- **Live Personal Vocabulary & Window-Scoped Context:** Add project terms directly from the Dashboard (applied immediately to Qwen 2.5 and Whisper without restart) plus automatic 1–2 phrase context memory that resets cleanly whenever you switch windows/tabs or pause for 90s.
+- **Velvet Tap Tactile Sounds & Speech Auto-Gain:** Soft in-memory tactile sound cues (Bluetooth-friendly) and automatic quiet-microphone normalization without boosting background silence.
 - **Isolated platform layer:** All OS-specific integrations live behind `dicto/platform/base.py` (`Win32Platform` today, ready for future macOS/Linux adapters).
 
 ## Hardware Profiles

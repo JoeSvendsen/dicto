@@ -25,6 +25,7 @@ from dicto.constants import (
     SINGLE_INSTANCE_MUTEX_NAME,
 )
 from dicto.hardware import detect_hardware, resolve_slm_gpu_layers, resolve_whisper_device
+from dicto.i18n import resolve_ui_language, t as tr
 from dicto.logging_setup import (
     LEGACY_HISTORY_LOG_FILENAME,
     append_history_log,
@@ -283,6 +284,30 @@ class DictoApp:
             "model": str(pp_cfg.get("model", "qwen2.5-1.5b")),
         }
 
+    def _get_ui_language(self) -> str:
+        return resolve_ui_language(self.config.get("ui", {}).get("language", "auto"))
+
+    def _on_select_ui_language(self, lang_code: str) -> None:
+        resolved = resolve_ui_language(lang_code)
+        self.config.setdefault("ui", {})["language"] = resolved
+        save_config(self.data_dir, self.config, target_path=self.config_path)
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.menu = build_tray_menu(
+                    get_active_engine=lambda: self.state.active_engine_name,
+                    get_calm_mode=lambda: bool(self.config.get("ui", {}).get("calm_mode", False)),
+                    on_select_engine=self._on_select_engine,
+                    on_toggle_calm=self._on_toggle_calm,
+                    on_open_dashboard=lambda: self.overlay.request_dashboard_toggle() if self.overlay else None,
+                    on_open_logs=self._on_open_logs,
+                    on_restart=self._on_restart,
+                    on_quit=self.shutdown,
+                    lang=resolved,
+                )
+                self.tray_icon.update_menu()
+            except Exception:
+                pass
+
     def _get_vocabulary_count(self) -> int:
         vocab = self.config.get("text_rules", {}).get("vocabulary", [])
         return len(vocab) if isinstance(vocab, list) else 0
@@ -393,7 +418,11 @@ class DictoApp:
                 elif mode == DictationMode.VOICE_EDIT:
                     complete_voice_edit(raw_text, self.state, self.platform, on_history=on_hist, duration=dur, config=self.config)
                 elif mode == DictationMode.AI_LOOKUP:
-                    default_act = self.config.get("post_processor", {}).get("ai_lookup", {}).get("default_action", "Переведи на русский язык")
+                    ui_lang = self._get_ui_language()
+                    default_act = self.config.get("post_processor", {}).get("ai_lookup", {}).get(
+                        "default_action",
+                        tr("ai_lookup_default_action", ui_lang),
+                    )
                     result = complete_ai_lookup(raw_text, self.state, self.platform, default_action=default_act, on_history=on_hist, duration=dur)
                     if lookup_ctx is not None:
                         def _show_result() -> None:
@@ -401,9 +430,9 @@ class DictoApp:
                             if card is None:
                                 return
                             if result:
-                                card.show_content(lookup_ctx.session_id, "✦ AI АНАЛИЗ", result)
+                                card.show_content(lookup_ctx.session_id, tr("ai_lookup_card_title", ui_lang), result)
                             else:
-                                card.show_error(lookup_ctx.session_id, "Не удалось получить ответ от языковой модели.")
+                                card.show_error(lookup_ctx.session_id, tr("ai_lookup_error", ui_lang))
                         self._schedule_ui(_show_result)
             except Exception as exc:
                 logger.error("Ошибка выполнения режима %s: %s", mode, exc, exc_info=True)
@@ -578,6 +607,8 @@ class DictoApp:
                         on_restart=self._on_restart,
                         get_vocabulary_count=self._get_vocabulary_count,
                         on_add_vocabulary_term=self._on_add_vocabulary_term,
+                        get_ui_language=self._get_ui_language,
+                        on_select_ui_language=self._on_select_ui_language,
                     )
                 self._dashboard.toggle()
 
@@ -601,6 +632,7 @@ class DictoApp:
                 on_open_logs=self._on_open_logs,
                 on_restart=self._on_restart,
                 on_quit=self.shutdown,
+                lang=self._get_ui_language(),
             )
             self.tray_icon = pystray.Icon(APP_NAME, create_status_icon("#10b981"), APP_NAME, menu)
             # Левый клик по иконке трея открывает/закрывает Dashboard

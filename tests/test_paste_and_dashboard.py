@@ -210,4 +210,41 @@ def test_post_processor_live_vocabulary_and_context_prompt():
     assert 'Исходная речь: "Запустим сервер."' in prompt
 
 
+def test_i18n_languages_and_resolution():
+    from dicto.i18n import SUPPORTED_UI_LANGUAGES, TRANSLATIONS, resolve_ui_language, t
+
+    assert SUPPORTED_UI_LANGUAGES == ("en", "ru", "es")
+    en_keys = set(TRANSLATIONS["en"].keys())
+    for lang in ("ru", "es"):
+        assert set(TRANSLATIONS[lang].keys()) == en_keys
+
+    assert resolve_ui_language("en") == "en"
+    assert resolve_ui_language("ru") == "ru"
+    assert resolve_ui_language("es") == "es"
+    assert "Personal" in t("vocab_title", "en", count=5).title()
+    assert "5" in t("vocab_title", "ru", count=5)
+    assert "5" in t("vocab_title", "es", count=5)
+
+
+def test_liquid_glass_panel_renders_refraction_and_rounded_corners():
+    from PIL import Image
+    from dicto.ui.liquid_glass import draw_glass_card, render_liquid_glass_panel
+
+    # Контрастный двухцветный фон (белая левая половина, тёмная правая) для проверки преломления
+    arr = np.zeros((160, 220, 3), dtype=np.uint8)
+    arr[:, :110] = 240
+    bg = Image.fromarray(arr, mode="RGB")
+
+    glass = render_liquid_glass_panel(bg, 220, 160, radius=20, outer_bg_rgb=(1, 1, 1))
+    assert glass.size == (220, 160)
+    # Угловой пиксель (0, 0) строго за пределами скруглённого прямоугольника -> key color (1, 1, 1)
+    assert glass.getpixel((0, 0)) == (1, 1, 1)
+    # Внутренний пиксель не key color
+    assert glass.getpixel((110, 80)) != (1, 1, 1)
+
+    with_card = draw_glass_card(glass, (16, 16, 200, 60), radius=10)
+    assert with_card.size == (220, 160)
+
+
+
 

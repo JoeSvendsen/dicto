@@ -109,6 +109,7 @@ def default_config() -> dict[str, Any]:
             },
         },
         "ui": {
+            "language": "auto",
             "calm_mode": False,
             "debug_transcription": False,
         },

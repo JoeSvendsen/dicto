@@ -1,4 +1,4 @@
-"""Полноценный Liquid Glass Dashboard Dicto AI v2.0 над системным треем."""
+"""Полноценный оптический Liquid Glass Dashboard Dicto AI v2.0 с локализацией EN / RU / ES."""
 
 from __future__ import annotations
 
@@ -7,8 +7,16 @@ import time
 import tkinter as tk
 from typing import Any, Callable, Optional
 
+from PIL import ImageTk
+
 from dicto.constants import APP_NAME
+from dicto.i18n import SUPPORTED_UI_LANGUAGES, t
 from dicto.platform import PlatformAdapter, Rect
+from dicto.ui.liquid_glass import (
+    capture_screen_region,
+    draw_glass_card,
+    render_liquid_glass_panel,
+)
 
 
 def compute_dashboard_geometry(
@@ -32,87 +40,76 @@ def compute_dashboard_geometry(
 def _build_engine_ui_state(
     active_engine: Optional[str],
     is_switching: bool,
+    lang: str = "en",
 ) -> dict[str, Any]:
     """Формирует цвета, текст статуса и параметры кнопки переключения ASR."""
-    green = "#10b981"
-    green_bg = "#10281b"
-    green_hover = "#183e29"
-    cyan = "#00d2ff"
-    cyan_bg = "#0a273b"
-    cyan_hover = "#123b57"
-    amber = "#f59e0b"
-    text_muted = "#94a3b8"
-    btn_bg = "#15172b"
+    green = "#34d399"
+    cyan = "#38bdf8"
+    amber = "#fbbf24"
+    muted = "#94a3b8"
 
     if is_switching:
         return {
             "dot_color": amber,
-            "status_text": "Переключение движка...",
-            "asr_text": "⏳ Переключение...",
+            "status_text": t("status_switching", lang),
+            "asr_text": t("asr_switching", lang),
             "asr_fg": amber,
-            "asr_bg": btn_bg,
-            "asr_hover": btn_bg,
+            "asr_rgba": (35, 30, 18, 130),
+            "asr_outline": (251, 191, 36, 90),
             "asr_target": None,
         }
     if active_engine == "tinyasr":
         return {
             "dot_color": green,
-            "status_text": "Готов • TinyASR (CPU, быстрый)",
+            "status_text": t("status_ready_tinyasr", lang),
             "asr_text": "● TinyASR (⇄ Whisper)",
             "asr_fg": green,
-            "asr_bg": green_bg,
-            "asr_hover": green_hover,
+            "asr_rgba": (16, 48, 34, 145),
+            "asr_outline": (52, 211, 153, 110),
             "asr_target": "whisper",
         }
     if active_engine == "whisper":
         return {
             "dot_color": cyan,
-            "status_text": "Готов • Whisper large-v3-turbo",
+            "status_text": t("status_ready_whisper", lang),
             "asr_text": "● Whisper (⇄ TinyASR)",
             "asr_fg": cyan,
-            "asr_bg": cyan_bg,
-            "asr_hover": cyan_hover,
+            "asr_rgba": (12, 42, 66, 145),
+            "asr_outline": (56, 189, 248, 110),
             "asr_target": "tinyasr",
         }
     return {
-        "dot_color": text_muted,
-        "status_text": "Загрузка модели...",
-        "asr_text": "○ Загрузка...",
-        "asr_fg": text_muted,
-        "asr_bg": btn_bg,
-        "asr_hover": btn_bg,
+        "dot_color": muted,
+        "status_text": t("status_loading", lang),
+        "asr_text": t("asr_loading", lang),
+        "asr_fg": muted,
+        "asr_rgba": (24, 28, 48, 130),
+        "asr_outline": (148, 163, 184, 70),
         "asr_target": None,
     }
 
 
 class DashboardWindow:
-    """Панель управления Dicto AI в стиле Liquid Glass в правом нижнем углу экрана."""
+    """Оптическая Liquid Glass панель управления Dicto AI с преломлением фона и i18n."""
 
-    BG = "#0b0c16"
-    CARD = "#121424"
-    BORDER = "#252846"
-    ACCENT = "#00d2ff"
-    GREEN = "#10b981"
-    AMBER = "#f59e0b"
-    PURPLE = "#a855f7"
-    PURPLE_BG = "#261b40"
-    PURPLE_HOVER = "#3a2562"
-    CYAN_BG = "#0a273b"
-    GREEN_BG = "#10281b"
+    WIDTH = 420
+    PAD_X = 18
+    RADIUS = 20
+    KEY_COLOR_RGB = (1, 1, 1)
+    KEY_COLOR_HEX = "#010101"
+
+    ACCENT = "#38bdf8"
+    GREEN = "#34d399"
+    AMBER = "#fbbf24"
+    PURPLE = "#c084fc"
     TEXT = "#f8fafc"
-    TEXT2 = "#94a3b8"
-    TEXT3 = "#64748b"
-    DIVIDER = "#181a2e"
-    BTN = "#15172b"
-    BTN_HOVER = "#242746"
-    CALM_ON_BG = "#10281b"
-    CALM_ON_HOVER = "#183e29"
-    LOG_ROW_HOVER = "#13152c"
-    COPIED_BG = "#133824"
-    WIDTH = 410
-    TARGET_ALPHA = 0.95
-    ANIM_STEPS = 8
-    ANIM_INTERVAL_MS = 18
+    TEXT2 = "#cbd5e1"
+    TEXT3 = "#94a3b8"
+    ENTRY_BG = "#101628"
+    ENTRY_BORDER = "#334155"
+
+    ANIM_STEPS = 7
+    ANIM_INTERVAL_MS = 16
 
     def __init__(
         self,
@@ -133,6 +130,8 @@ class DashboardWindow:
         on_restart: Optional[Callable[[], None]] = None,
         get_vocabulary_count: Optional[Callable[[], int]] = None,
         on_add_vocabulary_term: Optional[Callable[[str], int]] = None,
+        get_ui_language: Optional[Callable[[], str]] = None,
+        on_select_ui_language: Optional[Callable[[str], None]] = None,
     ):
         self.master = master
         self._get_active_engine = get_active_engine
@@ -150,10 +149,19 @@ class DashboardWindow:
         self._on_restart = on_restart
         self._get_vocabulary_count = get_vocabulary_count
         self._on_add_vocabulary_term = on_add_vocabulary_term
+        self._get_ui_language = get_ui_language
+        self._on_select_ui_language = on_select_ui_language
+
         self.window: Optional[tk.Toplevel] = None
         self._anim_after_id: Optional[str] = None
         self._allow_blur_close: bool = False
         self._closed_at: float = 0.0
+        self._bg_photo: Optional[ImageTk.PhotoImage] = None
+        self._bg_item_id: Optional[int] = None
+        self._canvas: Optional[tk.Canvas] = None
+        self._card_specs: list[tuple[tuple[int, int, int, int], int, tuple[int, int, int, int], tuple[int, int, int, int]]] = []
+        self._win_w: int = self.WIDTH
+        self._win_h: int = 560
 
     @property
     def is_visible(self) -> bool:
@@ -164,12 +172,17 @@ class DashboardWindow:
         except Exception:
             return False
 
+    def _lang(self) -> str:
+        if self._get_ui_language is not None:
+            val = self._get_ui_language()
+            if val in SUPPORTED_UI_LANGUAGES:
+                return val
+        return "en"
+
     def toggle(self) -> None:
         if self.is_visible:
             self.close()
         else:
-            # Защита от мгновенного повторного открытия при клике на иконку трея,
-            # когда панель только что закрылась по потере фокуса (FocusOut)
             if (time.monotonic() - self._closed_at) < 0.25:
                 return
             self.show()
@@ -189,6 +202,9 @@ class DashboardWindow:
             except Exception:
                 pass
             self.window = None
+        self._canvas = None
+        self._bg_photo = None
+        self._bg_item_id = None
 
     def _copy_text(self, text: str) -> None:
         if not text:
@@ -204,7 +220,49 @@ class DashboardWindow:
 
     def _reopen(self) -> None:
         self.close()
+        self._closed_at = 0.0
         self.show()
+
+    def _render_backdrop_for_rect(self, x: int, y: int, w: int, h: int) -> ImageTk.PhotoImage:
+        shot = capture_screen_region(x, y, w, h)
+        img = render_liquid_glass_panel(
+            shot,
+            w,
+            h,
+            radius=self.RADIUS,
+            blur_radius=15.0,
+            rim_width=26.0,
+            refraction_px=14.0,
+            chroma_px=2.5,
+            tint_rgb=(12, 16, 30),
+            tint_alpha=0.55,
+            outer_bg_rgb=self.KEY_COLOR_RGB,
+        )
+        for box, rad, fill_rgba, out_rgba in self._card_specs:
+            img = draw_glass_card(img, box, radius=rad, fill_rgba=fill_rgba, outline_rgba=out_rgba)
+        return ImageTk.PhotoImage(img)
+
+    def _refresh_backdrop_at_current_pos(self) -> None:
+        win = self.window
+        cv = self._canvas
+        if win is None or cv is None or self._bg_item_id is None:
+            return
+        try:
+            if not win.winfo_exists():
+                return
+            nx, ny = win.winfo_x(), win.winfo_y()
+            prev_blur = self._allow_blur_close
+            self._allow_blur_close = False
+            win.withdraw()
+            win.update_idletasks()
+            photo = self._render_backdrop_for_rect(nx, ny, self._win_w, self._win_h)
+            self._bg_photo = photo
+            cv.itemconfigure(self._bg_item_id, image=photo)
+            win.deiconify()
+            win.focus_force()
+            self._allow_blur_close = prev_blur
+        except Exception:
+            pass
 
     def _animate_in(
         self,
@@ -222,10 +280,10 @@ class DashboardWindow:
             self._anim_after_id = None
             return
 
-        t = step / self.ANIM_STEPS
-        ease = 1.0 - (1.0 - t) ** 3
+        t_norm = step / self.ANIM_STEPS
+        ease = 1.0 - (1.0 - t_norm) ** 3
         y = int(y_start + (y_end - y_start) * ease)
-        alpha = min(self.TARGET_ALPHA, ease * 1.3)
+        alpha = min(1.0, ease * 1.25)
 
         try:
             win.geometry(f"{w}x{h}+{x}+{y}")
@@ -253,503 +311,54 @@ class DashboardWindow:
         if self.is_visible:
             return
 
-        win = tk.Toplevel(self.master)
-        win.title(f"{APP_NAME} AI Dashboard")
-        win.overrideredirect(True)
-        win.attributes("-topmost", True)
-        win.attributes("-alpha", 0.0)
-        win.configure(bg=self.BORDER)
-        win.protocol("WM_DELETE_WINDOW", self.close)
-        self.window = win
+        lang = self._lang()
+        logs = (self._get_recent_logs() if self._get_recent_logs is not None else [])[-10:]
+        has_vocab = self._on_add_vocabulary_term is not None
+        has_restart = self._on_restart is not None
 
-        drag_state = {"x": 0, "y": 0}
+        # Расчёт высоты панели заранее (чтобы точно захватить фон под финальной позицией)
+        w = self.WIDTH
+        pad = self.PAD_X
+        inner_w = w - pad * 2
+        row_h = 22
+        history_block_h = max(24, len(logs) * row_h) if logs else 24
 
-        def on_drag_start(event) -> None:
-            drag_state["x"] = event.x_root - win.winfo_x()
-            drag_state["y"] = event.y_root - win.winfo_y()
+        y_cursor = 18
+        y_header = y_cursor
+        y_cursor += 30
+        y_status = y_cursor
+        y_cursor += 24
+        modes_box = (pad, y_cursor, w - pad, y_cursor + 74)
+        y_cursor += 84
+        y_stats = y_cursor
+        y_cursor += 22
+        y_div1 = y_cursor
+        y_cursor += 10
+        y_hist_hdr = y_cursor
+        y_cursor += 20
+        y_hist_start = y_cursor
+        y_cursor += history_block_h + 10
+        y_div2 = y_cursor
+        y_cursor += 10
+        y_eng_hdr = y_cursor
+        y_cursor += 18
+        y_eng_btns = y_cursor
+        eng_btn_h = 28
+        y_cursor += eng_btn_h + 12
 
-        def on_drag_motion(event) -> None:
-            win.geometry(f"+{event.x_root - drag_state['x']}+{event.y_root - drag_state['y']}")
+        y_vocab_hdr = y_cursor
+        y_vocab_row = y_cursor + 18
+        if has_vocab:
+            y_cursor += 58
 
-        # Внешний контейнер с рамкой 1px
-        inner = tk.Frame(win, bg=self.BG)
-        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        y_actions = y_cursor
+        act_btn_h = 28
+        h = y_actions + act_btn_h + 18
 
-        # Верхняя акцентная полоска
-        accent_stripe = tk.Frame(inner, bg=self.ACCENT, height=2, cursor="fleur")
-        accent_stripe.pack(fill="x")
-        accent_stripe.bind("<Button-1>", on_drag_start)
-        accent_stripe.bind("<B1-Motion>", on_drag_motion)
+        self._win_w = w
+        self._win_h = h
 
-        main = tk.Frame(inner, bg=self.BG)
-        main.pack(fill="both", expand=True, padx=18, pady=(14, 16))
-
-        spacer = tk.Frame(main, bg=self.BG, height=0, width=self.WIDTH - 36)
-        spacer.pack(fill="x")
-        spacer.pack_propagate(False)
-
-        # -- Шапка --
-        hdr = tk.Frame(main, bg=self.BG, cursor="fleur")
-        hdr.pack(fill="x", pady=(0, 4))
-        hdr.bind("<Button-1>", on_drag_start)
-        hdr.bind("<B1-Motion>", on_drag_motion)
-
-        title_box = tk.Frame(hdr, bg=self.BG, cursor="fleur")
-        title_box.pack(side="left")
-        title_box.bind("<Button-1>", on_drag_start)
-        title_box.bind("<B1-Motion>", on_drag_motion)
-
-        lbl_title = tk.Label(
-            title_box,
-            text=APP_NAME,
-            font=("Segoe UI", 14, "bold"),
-            fg=self.TEXT,
-            bg=self.BG,
-            cursor="fleur",
-        )
-        lbl_title.pack(side="left")
-        lbl_title.bind("<Button-1>", on_drag_start)
-        lbl_title.bind("<B1-Motion>", on_drag_motion)
-
-        badge_ai = tk.Label(
-            title_box,
-            text="✦ AI v2.0",
-            font=("Segoe UI", 8, "bold"),
-            fg=self.ACCENT,
-            bg=self.CYAN_BG,
-            padx=6,
-            pady=1,
-        )
-        badge_ai.pack(side="left", padx=(8, 0))
-
-        close_btn = tk.Label(
-            hdr,
-            text="\u2715",
-            font=("Segoe UI", 11),
-            fg=self.TEXT3,
-            bg=self.BG,
-            cursor="hand2",
-            padx=6,
-            pady=2,
-        )
-        close_btn.pack(side="right")
-        close_btn.bind("<Button-1>", lambda _e: self.close())
-        close_btn.bind("<Enter>", lambda _e: close_btn.configure(fg=self.ACCENT))
-        close_btn.bind("<Leave>", lambda _e: close_btn.configure(fg=self.TEXT3))
-
-        # -- Статус движка --
-        active = self._get_active_engine()
-        switching = bool(self._is_switching_engine()) if self._is_switching_engine else False
-        eng_ui = _build_engine_ui_state(active, switching)
-
-        status_f = tk.Frame(main, bg=self.BG)
-        status_f.pack(fill="x", pady=(2, 8))
-
-        dot_cv = tk.Canvas(status_f, width=10, height=10, bg=self.BG, highlightthickness=0)
-        dot_cv.pack(side="left", padx=(0, 7), pady=3)
-        dot_cv.create_oval(1, 1, 9, 9, fill=eng_ui["dot_color"], outline=eng_ui["dot_color"])
-
-        tk.Label(
-            status_f,
-            text=eng_ui["status_text"],
-            font=("Segoe UI", 9, "bold"),
-            fg=self.TEXT2,
-            bg=self.BG,
-        ).pack(side="left")
-
-        # -- Режимы и хоткеи --
-        modes_box = tk.Frame(main, bg=self.CARD, padx=10, pady=8)
-        modes_box.pack(fill="x", pady=(4, 10))
-
-        def make_mode_row(key_txt: str, name_txt: str, desc_txt: str, fg_chip: str, bg_chip: str) -> None:
-            r = tk.Frame(modes_box, bg=self.CARD)
-            r.pack(fill="x", pady=2)
-            tk.Label(
-                r,
-                text=key_txt,
-                font=("Consolas", 8, "bold"),
-                fg=fg_chip,
-                bg=bg_chip,
-                padx=6,
-                pady=1,
-                width=11,
-                anchor="center",
-            ).pack(side="left")
-            tk.Label(
-                r,
-                text=name_txt,
-                font=("Segoe UI", 8, "bold"),
-                fg=self.TEXT,
-                bg=self.CARD,
-            ).pack(side="left", padx=(8, 4))
-            tk.Label(
-                r,
-                text=f"• {desc_txt}",
-                font=("Segoe UI", 8),
-                fg=self.TEXT3,
-                bg=self.CARD,
-            ).pack(side="left")
-
-        make_mode_row("Ctrl+Alt+D", "Диктовка", "вставка речи на месте", self.GREEN, self.GREEN_BG)
-        make_mode_row("Ctrl+Alt+F", "Voice Edit", "исправление текста", self.PURPLE, self.PURPLE_BG)
-        make_mode_row("Ctrl+Alt+T", "AI Lookup", "перевод у курсора", self.ACCENT, self.CYAN_BG)
-
-        # -- Статистика за сегодня --
-        dict_count, edit_count, total_sec = (
-            self._get_stats() if self._get_stats is not None else (0, 0, 0.0)
-        )
-        minutes = total_sec / 60.0
-
-        stats_strip = tk.Frame(main, bg=self.BG)
-        stats_strip.pack(fill="x", pady=(0, 10))
-
-        tk.Label(stats_strip, text="СЕГОДНЯ:", font=("Segoe UI", 7, "bold"), fg=self.TEXT3, bg=self.BG).pack(
-            side="left", padx=(0, 6)
-        )
-        tk.Label(stats_strip, text=f"● {dict_count}", font=("Segoe UI", 8, "bold"), fg=self.GREEN, bg=self.BG).pack(
-            side="left"
-        )
-        tk.Label(stats_strip, text="диктов.", font=("Segoe UI", 7), fg=self.TEXT2, bg=self.BG).pack(
-            side="left", padx=(2, 8)
-        )
-        tk.Label(stats_strip, text=f"● {edit_count}", font=("Segoe UI", 8, "bold"), fg=self.PURPLE, bg=self.BG).pack(
-            side="left"
-        )
-        tk.Label(stats_strip, text="AI действий", font=("Segoe UI", 7), fg=self.TEXT2, bg=self.BG).pack(
-            side="left", padx=(2, 8)
-        )
-        tk.Label(stats_strip, text=f"● {minutes:.1f} мин", font=("Segoe UI", 8, "bold"), fg=self.AMBER, bg=self.BG).pack(
-            side="left"
-        )
-        tk.Label(stats_strip, text="сэкономлено", font=("Segoe UI", 7), fg=self.TEXT2, bg=self.BG).pack(
-            side="left", padx=(2, 0)
-        )
-
-        tk.Frame(main, bg=self.DIVIDER, height=1).pack(fill="x", pady=(0, 8))
-
-        # -- История (12 последних записей) --
-        logs = self._get_recent_logs() if self._get_recent_logs is not None else []
-
-        history_hdr = tk.Frame(main, bg=self.BG)
-        history_hdr.pack(fill="x", pady=(0, 6))
-        tk.Label(history_hdr, text="ИСТОРИЯ", font=("Segoe UI", 8, "bold"), fg=self.TEXT3, bg=self.BG).pack(
-            side="left"
-        )
-        tk.Label(
-            history_hdr,
-            text="кликните для копирования",
-            font=("Segoe UI", 7),
-            fg=self.TEXT3,
-            bg=self.BG,
-        ).pack(side="right")
-
-        if logs:
-            today_str = datetime.now().strftime("%Y-%m-%d")
-            for entry in reversed(logs):
-                row = tk.Frame(main, bg=self.BG, cursor="hand2")
-                row.pack(fill="x", pady=1)
-
-                is_today = entry.get("date") == today_str
-                time_s = str(entry.get("time", ""))
-                date_s = str(entry.get("date", ""))
-                time_display = time_s[:5] if is_today else f"{date_s[5:]} {time_s[:5]}"
-                time_width = 5 if is_today else 10
-
-                tk.Label(
-                    row,
-                    text=time_display,
-                    font=("Consolas", 8),
-                    fg=self.TEXT3,
-                    bg=self.BG,
-                    width=time_width,
-                    anchor="w",
-                ).pack(side="left")
-
-                entry_type = entry.get("type")
-                if entry_type == "lookup":
-                    tk.Label(
-                        row,
-                        text="✦ Lookup",
-                        font=("Segoe UI", 7, "bold"),
-                        fg=self.ACCENT,
-                        bg=self.CYAN_BG,
-                        padx=4,
-                        pady=0,
-                    ).pack(side="left", padx=(4, 6))
-                    prompt_txt = entry.get("prompt", "")
-                    res_txt = entry.get("text", "")
-                    preview = f"{prompt_txt} \u2192 {res_txt}" if prompt_txt else res_txt
-                elif entry_type == "edit":
-                    tk.Label(
-                        row,
-                        text="✦ Edit",
-                        font=("Segoe UI", 7, "bold"),
-                        fg=self.PURPLE,
-                        bg=self.PURPLE_BG,
-                        padx=4,
-                        pady=0,
-                    ).pack(side="left", padx=(4, 6))
-                    prompt_txt = entry.get("prompt", "")
-                    res_txt = entry.get("text", "")
-                    preview = f"\u00ab{prompt_txt}\u00bb \u2192 {res_txt}" if prompt_txt else res_txt
-                else:
-                    dur_val = float(entry.get("duration", 0) or 0)
-                    if dur_val > 0:
-                        tk.Label(
-                            row,
-                            text=f"{dur_val:.0f}s",
-                            font=("Consolas", 8),
-                            fg="#f97316",
-                            bg=self.BG,
-                            width=3,
-                            anchor="e",
-                        ).pack(side="left", padx=(3, 6))
-                    else:
-                        tk.Frame(row, bg=self.BG, width=28).pack(side="left")
-                    preview = str(entry.get("text", ""))
-
-                max_chars = 38 if is_today else 32
-                if len(preview) > max_chars:
-                    preview = preview[:max_chars] + "\u2026"
-
-                tk.Label(row, text=preview, font=("Segoe UI", 8), fg=self.TEXT2, bg=self.BG, anchor="w").pack(
-                    side="left", fill="x"
-                )
-
-                full_text = str(entry.get("text", ""))
-                all_widgets = [row] + list(row.winfo_children())
-
-                def _on_copy(_e, txt=full_text, ws=all_widgets) -> None:
-                    self._copy_text(txt)
-                    for w in ws:
-                        try:
-                            w.configure(bg=self.COPIED_BG)
-                        except Exception:
-                            pass
-                    row_ref = ws[0]
-
-                    def _restore_bg(widgets=ws) -> None:
-                        for w in widgets:
-                            try:
-                                if w.winfo_exists():
-                                    w.configure(bg=self.BG)
-                            except Exception:
-                                pass
-
-                    try:
-                        row_ref.after(350, _restore_bg)
-                    except Exception:
-                        pass
-
-                for w in all_widgets:
-                    w.bind("<Button-1>", _on_copy)
-                    w.bind(
-                        "<Enter>",
-                        lambda _e, ws=all_widgets: [x.configure(bg=self.LOG_ROW_HOVER) for x in ws if x.winfo_exists()],
-                    )
-                    w.bind(
-                        "<Leave>",
-                        lambda _e, ws=all_widgets: [x.configure(bg=self.BG) for x in ws if x.winfo_exists()],
-                    )
-        else:
-            tk.Label(main, text="Записей пока нет", font=("Segoe UI", 8), fg=self.TEXT3, bg=self.BG).pack(
-                anchor="w", pady=(0, 4)
-            )
-
-        tk.Frame(main, bg=self.DIVIDER, height=1).pack(fill="x", pady=(10, 8))
-
-        # -- Блок ДВИЖКИ (STT & SLM) --
-        eng_header = tk.Frame(main, bg=self.BG)
-        eng_header.pack(fill="x", pady=(0, 4))
-        tk.Label(eng_header, text="ДВИЖКИ (STT & SLM)", font=("Segoe UI", 8, "bold"), fg=self.TEXT3, bg=self.BG).pack(
-            side="left"
-        )
-
-        eng_btns = tk.Frame(main, bg=self.BG)
-        eng_btns.pack(fill="x", pady=(0, 10))
-
-        btn_asr = tk.Label(
-            eng_btns,
-            text=eng_ui["asr_text"],
-            font=("Segoe UI", 8, "bold"),
-            fg=eng_ui["asr_fg"],
-            bg=eng_ui["asr_bg"],
-            padx=6,
-            pady=5,
-            cursor="hand2" if eng_ui["asr_target"] else "arrow",
-        )
-        btn_asr.pack(side="left", expand=True, fill="x", padx=(0, 3))
-        if eng_ui["asr_target"]:
-            target = eng_ui["asr_target"]
-            btn_asr.bind("<Button-1>", lambda _e, tgt=target: (self._on_select_engine(tgt), self.close()))
-            btn_asr.bind("<Enter>", lambda _e, b=btn_asr, h=eng_ui["asr_hover"]: b.configure(bg=h))
-            btn_asr.bind("<Leave>", lambda _e, b=btn_asr, c=eng_ui["asr_bg"]: b.configure(bg=c))
-
-        slm_info = self._get_slm_info() if self._get_slm_info is not None else {"enabled": False, "model": "rules_only"}
-        slm_enabled = bool(slm_info.get("enabled", False))
-        slm_model = str(slm_info.get("model", "qwen2.5-1.5b")).lower()
-        if slm_enabled:
-            is_15b = "1.5b" in slm_model
-            slm_text = "● Qwen 2.5-1.5B (⇄ 0.5B)" if is_15b else "● Qwen 2.5-0.5B (⇄ 1.5B)"
-            slm_fg = self.PURPLE
-            slm_bg = self.PURPLE_BG
-            slm_hover = self.PURPLE_HOVER
-            can_toggle_slm = self._on_toggle_slm is not None
-        else:
-            slm_text = "○ SLM отключена (rules_only)"
-            slm_fg = self.TEXT3
-            slm_bg = self.BTN
-            slm_hover = self.BTN
-            can_toggle_slm = False
-
-        btn_slm = tk.Label(
-            eng_btns,
-            text=slm_text,
-            font=("Segoe UI", 8, "bold"),
-            fg=slm_fg,
-            bg=slm_bg,
-            padx=6,
-            pady=5,
-            cursor="hand2" if can_toggle_slm else "arrow",
-        )
-        btn_slm.pack(side="left", expand=True, fill="x", padx=(3, 0))
-        if can_toggle_slm and self._on_toggle_slm is not None:
-            btn_slm.bind("<Button-1>", lambda _e: self._on_toggle_slm())
-            btn_slm.bind("<Enter>", lambda _e, b=btn_slm, h=slm_hover: b.configure(bg=h))
-            btn_slm.bind("<Leave>", lambda _e, b=btn_slm, c=slm_bg: b.configure(bg=c))
-
-        # -- Быстрое пополнение личного словаря (без перезапуска) --
-        if self._on_add_vocabulary_term is not None:
-            vocab_hdr = tk.Frame(main, bg=self.BG)
-            vocab_hdr.pack(fill="x", pady=(0, 4))
-            vocab_cnt = int(self._get_vocabulary_count()) if self._get_vocabulary_count is not None else 0
-            lbl_vocab_title = tk.Label(
-                vocab_hdr,
-                text=f"ЛИЧНЫЙ СЛОВАРЬ ({vocab_cnt})",
-                font=("Segoe UI", 8, "bold"),
-                fg=self.TEXT3,
-                bg=self.BG,
-            )
-            lbl_vocab_title.pack(side="left")
-            lbl_vocab_status = tk.Label(
-                vocab_hdr,
-                text="термины через запятую",
-                font=("Segoe UI", 7),
-                fg=self.TEXT3,
-                bg=self.BG,
-            )
-            lbl_vocab_status.pack(side="right")
-
-            vocab_row = tk.Frame(main, bg=self.BG)
-            vocab_row.pack(fill="x", pady=(0, 10))
-
-            vocab_entry = tk.Entry(
-                vocab_row,
-                font=("Segoe UI", 9),
-                bg=self.CARD,
-                fg=self.TEXT,
-                insertbackground=self.ACCENT,
-                relief=tk.FLAT,
-                highlightthickness=1,
-                highlightbackground=self.BORDER,
-                highlightcolor=self.ACCENT,
-            )
-            vocab_entry.pack(side="left", expand=True, fill="x", ipady=4, padx=(0, 6))
-
-            def _submit_vocab(_e=None) -> None:
-                raw = vocab_entry.get().strip()
-                if not raw or self._on_add_vocabulary_term is None:
-                    return
-                added = self._on_add_vocabulary_term(raw)
-                vocab_entry.delete(0, tk.END)
-                new_cnt = int(self._get_vocabulary_count()) if self._get_vocabulary_count is not None else vocab_cnt
-                lbl_vocab_title.configure(text=f"ЛИЧНЫЙ СЛОВАРЬ ({new_cnt})")
-                if added > 0:
-                    lbl_vocab_status.configure(text=f"✓ Добавлено: {added}", fg=self.GREEN)
-                else:
-                    lbl_vocab_status.configure(text="Уже есть в словаре", fg=self.AMBER)
-                try:
-                    win.after(
-                        1500,
-                        lambda: lbl_vocab_status.configure(text="термины через запятую", fg=self.TEXT3)
-                        if lbl_vocab_status.winfo_exists()
-                        else None,
-                    )
-                except Exception:
-                    pass
-
-            vocab_entry.bind("<Return>", _submit_vocab)
-            btn_add_vocab = tk.Label(
-                vocab_row,
-                text="+ В словарь",
-                font=("Segoe UI Semibold", 8),
-                fg=self.ACCENT,
-                bg=self.CYAN_BG,
-                padx=10,
-                pady=5,
-                cursor="hand2",
-            )
-            btn_add_vocab.pack(side="right")
-            btn_add_vocab.bind("<Button-1>", _submit_vocab)
-            btn_add_vocab.bind("<Enter>", lambda _e: btn_add_vocab.configure(bg="#123b57"))
-            btn_add_vocab.bind("<Leave>", lambda _e: btn_add_vocab.configure(bg=self.CYAN_BG))
-
-        # -- Нижние кнопки действий --
-        btns = tk.Frame(main, bg=self.BG)
-        btns.pack(fill="x")
-
-        def make_action_btn(
-            text: str,
-            command: Callable[[], None],
-            bg_c: str = self.BTN,
-            hover_c: str = self.BTN_HOVER,
-            fg_c: str = self.TEXT,
-        ) -> tk.Label:
-            btn = tk.Label(
-                btns,
-                text=text,
-                font=("Segoe UI Semibold", 8),
-                fg=fg_c,
-                bg=bg_c,
-                padx=8,
-                pady=6,
-                cursor="hand2",
-            )
-            btn.pack(side="left", expand=True, fill="x", padx=2)
-            btn.bind("<Button-1>", lambda _e: command())
-            btn.bind("<Enter>", lambda _e: btn.configure(bg=hover_c))
-            btn.bind("<Leave>", lambda _e: btn.configure(bg=bg_c))
-            return btn
-
-        def toggle_calm_and_refresh() -> None:
-            self._on_toggle_calm()
-            self._reopen()
-
-        if self._get_calm_mode():
-            make_action_btn("✓ Calm", toggle_calm_and_refresh, self.CALM_ON_BG, self.CALM_ON_HOVER)
-        else:
-            make_action_btn("Calm Mode", toggle_calm_and_refresh)
-
-        make_action_btn("Логи", self._on_open_logs)
-        if self._on_restart is not None:
-            make_action_btn("⟳ Перезапуск", self._on_restart)
-        make_action_btn("✕ Выход", self._on_quit)
-
-        # -- Liquid Glass chrome + позиционирование над треем --
-        win.update_idletasks()
-        if self._platform is not None:
-            try:
-                self._platform.apply_window_chrome(
-                    win.winfo_id(),
-                    topmost=True,
-                    liquid_glass=True,
-                    dark_titlebar=True,
-                )
-            except Exception:
-                pass
-
-        win_w = max(self.WIDTH, win.winfo_reqwidth())
-        win_h = win.winfo_reqheight()
+        # Вычисляем финальные координаты над треем ДО захвата фона
         screen_w = self.master.winfo_screenwidth()
         screen_h = self.master.winfo_screenheight()
         work_area = None
@@ -758,18 +367,374 @@ class DashboardWindow:
                 work_area = self._platform.get_cursor_context().work_area
             except Exception:
                 work_area = None
+        x, y_end, y_start = compute_dashboard_geometry(w, h, screen_w, screen_h, work_area=work_area)
 
-        x, y_end, y_start = compute_dashboard_geometry(
-            win_w=win_w,
-            win_h=win_h,
-            screen_w=screen_w,
-            screen_h=screen_h,
-            work_area=work_area,
+        # Собираем спецификации полупрозрачных стеклянных карточек и кнопок
+        active = self._get_active_engine()
+        switching = bool(self._is_switching_engine()) if self._is_switching_engine else False
+        eng_ui = _build_engine_ui_state(active, switching, lang=lang)
+
+        slm_info = self._get_slm_info() if self._get_slm_info is not None else {"enabled": False, "model": "rules_only"}
+        slm_enabled = bool(slm_info.get("enabled", False))
+        slm_model = str(slm_info.get("model", "qwen2.5-1.5b")).lower()
+        if slm_enabled:
+            is_15b = "1.5b" in slm_model
+            slm_text = "● Qwen 2.5-1.5B (⇄ 0.5B)" if is_15b else "● Qwen 2.5-0.5B (⇄ 1.5B)"
+            slm_fg = self.PURPLE
+            slm_rgba = (44, 24, 72, 145)
+            slm_outline = (192, 132, 252, 105)
+            can_toggle_slm = self._on_toggle_slm is not None
+        else:
+            slm_text = t("slm_disabled", lang)
+            slm_fg = self.TEXT3
+            slm_rgba = (22, 26, 44, 125)
+            slm_outline = (148, 163, 184, 55)
+            can_toggle_slm = False
+
+        half_w = (inner_w - 8) // 2
+        asr_box = (pad, y_eng_btns, pad + half_w, y_eng_btns + eng_btn_h)
+        slm_box = (pad + half_w + 8, y_eng_btns, w - pad, y_eng_btns + eng_btn_h)
+
+        # Нижние кнопки действий
+        action_specs: list[tuple[str, Callable[[], None], tuple[int, int, int, int], tuple[int, int, int, int]]] = []
+        calm_on = bool(self._get_calm_mode())
+
+        def toggle_calm_and_refresh() -> None:
+            self._on_toggle_calm()
+            self._reopen()
+
+        if calm_on:
+            action_specs.append((t("btn_calm_on", lang), toggle_calm_and_refresh, (16, 52, 36, 150), (52, 211, 153, 105)))
+        else:
+            action_specs.append((t("btn_calm_off", lang), toggle_calm_and_refresh, (22, 28, 48, 135), (255, 255, 255, 42)))
+        action_specs.append((t("btn_logs", lang), self._on_open_logs, (22, 28, 48, 135), (255, 255, 255, 42)))
+        if has_restart and self._on_restart is not None:
+            action_specs.append((t("btn_restart", lang), self._on_restart, (22, 28, 48, 135), (255, 255, 255, 42)))
+        action_specs.append((t("btn_quit", lang), self._on_quit, (48, 20, 28, 140), (248, 113, 113, 85)))
+
+        n_act = len(action_specs)
+        gap_act = 6
+        act_w = (inner_w - gap_act * (n_act - 1)) // n_act
+        action_boxes: list[tuple[int, int, int, int]] = []
+        for idx in range(n_act):
+            bx1 = pad + idx * (act_w + gap_act)
+            bx2 = (w - pad) if idx == n_act - 1 else (bx1 + act_w)
+            action_boxes.append((bx1, y_actions, bx2, y_actions + act_btn_h))
+
+        # Карточка кнопки "+ В словарь"
+        vocab_btn_w = 88
+        vocab_btn_box = (w - pad - vocab_btn_w, y_vocab_row, w - pad, y_vocab_row + 26)
+
+        # Сохраняем все стеклянные подложки для рендерера
+        self._card_specs = [
+            (modes_box, 11, (10, 15, 30, 112), (255, 255, 255, 38)),
+            (asr_box, 8, eng_ui["asr_rgba"], eng_ui["asr_outline"]),
+            (slm_box, 8, slm_rgba, slm_outline),
+        ]
+        if has_vocab:
+            self._card_specs.append((vocab_btn_box, 8, (12, 44, 68, 150), (56, 189, 248, 115)))
+        for idx, b in enumerate(action_boxes):
+            self._card_specs.append((b, 8, action_specs[idx][2], action_specs[idx][3]))
+
+        # Рендерим оптический Liquid Glass фон ДО показа окна (чтобы не захватить само окно)
+        photo = self._render_backdrop_for_rect(x, y_end, w, h)
+        self._bg_photo = photo
+
+        win = tk.Toplevel(self.master)
+        win.title(f"{APP_NAME} AI Dashboard")
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.attributes("-alpha", 0.0)
+        win.configure(bg=self.KEY_COLOR_HEX)
+        try:
+            win.attributes("-transparentcolor", self.KEY_COLOR_HEX)
+        except Exception:
+            pass
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        self.window = win
+
+        cv = tk.Canvas(win, width=w, height=h, bg=self.KEY_COLOR_HEX, highlightthickness=0, bd=0)
+        cv.pack(fill="both", expand=True)
+        self._canvas = cv
+
+        self._bg_item_id = cv.create_image(0, 0, anchor="nw", image=photo)
+
+        # -- Перетаскивание окна за верхнюю шапку --
+        drag_state = {"active": False, "x": 0, "y": 0, "moved": False}
+
+        def on_drag_start(event) -> None:
+            drag_state["active"] = True
+            drag_state["moved"] = False
+            drag_state["x"] = event.x_root - win.winfo_x()
+            drag_state["y"] = event.y_root - win.winfo_y()
+
+        def on_drag_motion(event) -> None:
+            if not drag_state["active"]:
+                return
+            drag_state["moved"] = True
+            win.geometry(f"+{event.x_root - drag_state['x']}+{event.y_root - drag_state['y']}")
+
+        def on_drag_end(_event) -> None:
+            was_moved = drag_state["moved"]
+            drag_state["active"] = False
+            drag_state["moved"] = False
+            if was_moved:
+                self._refresh_backdrop_at_current_pos()
+
+        drag_zone = cv.create_rectangle(0, 0, w - 130, 48, fill="", outline="")
+        cv.tag_bind(drag_zone, "<Button-1>", on_drag_start)
+        cv.tag_bind(drag_zone, "<B1-Motion>", on_drag_motion)
+        cv.tag_bind(drag_zone, "<ButtonRelease-1>", on_drag_end)
+
+        # -- Шапка: Dicto + ✦ AI v2.0 --
+        t_brand = cv.create_text(pad, y_header + 12, text=APP_NAME, anchor="w", fill=self.TEXT, font=("Segoe UI", 14, "bold"))
+        cv.tag_bind(t_brand, "<Button-1>", on_drag_start)
+        cv.tag_bind(t_brand, "<B1-Motion>", on_drag_motion)
+        cv.tag_bind(t_brand, "<ButtonRelease-1>", on_drag_end)
+
+        cv.create_text(pad + 62, y_header + 13, text="✦ AI v2.0", anchor="w", fill=self.ACCENT, font=("Segoe UI", 8, "bold"))
+
+        # -- Переключатель языка EN | RU | ES в шапке --
+        if self._on_select_ui_language is not None:
+            lang_x = w - pad - 92
+            for idx, code in enumerate(SUPPORTED_UI_LANGUAGES):
+                is_curr = code == lang
+                lx = lang_x + idx * 24
+                tag_lang = f"lang_{code}"
+                cv.create_text(
+                    lx,
+                    y_header + 12,
+                    text=code.upper(),
+                    anchor="center",
+                    fill=self.ACCENT if is_curr else self.TEXT3,
+                    font=("Segoe UI", 8, "bold" if is_curr else "normal"),
+                    tags=(tag_lang,),
+                )
+
+                def _make_lang_cb(c=code):
+                    def _cb(_e) -> None:
+                        if self._on_select_ui_language is not None and c != lang:
+                            self._on_select_ui_language(c)
+                            self._reopen()
+                    return _cb
+
+                cv.tag_bind(tag_lang, "<Button-1>", _make_lang_cb())
+                cv.tag_bind(tag_lang, "<Enter>", lambda _e: cv.configure(cursor="hand2"))
+                cv.tag_bind(tag_lang, "<Leave>", lambda _e: cv.configure(cursor=""))
+
+        # -- Кнопка закрытия ✕ --
+        close_id = cv.create_text(w - pad - 4, y_header + 12, text="\u2715", anchor="e", fill=self.TEXT3, font=("Segoe UI", 11))
+        cv.tag_bind(close_id, "<Button-1>", lambda _e: self.close())
+        cv.tag_bind(close_id, "<Enter>", lambda _e: (cv.itemconfigure(close_id, fill=self.ACCENT), cv.configure(cursor="hand2")))
+        cv.tag_bind(close_id, "<Leave>", lambda _e: (cv.itemconfigure(close_id, fill=self.TEXT3), cv.configure(cursor="")))
+
+        # -- Статус движка --
+        cv.create_oval(pad, y_status + 5, pad + 8, y_status + 13, fill=eng_ui["dot_color"], outline=eng_ui["dot_color"])
+        cv.create_text(pad + 15, y_status + 9, text=eng_ui["status_text"], anchor="w", fill=self.TEXT2, font=("Segoe UI", 9, "bold"))
+
+        # -- Режимы и хоткеи --
+        mode_rows = [
+            ("Ctrl+Alt+D", t("mode_dictation", lang), t("mode_dictation_desc", lang), self.GREEN),
+            ("Ctrl+Alt+F", t("mode_voice_edit", lang), t("mode_voice_edit_desc", lang), self.PURPLE),
+            ("Ctrl+Alt+T", t("mode_ai_lookup", lang), t("mode_ai_lookup_desc", lang), self.ACCENT),
+        ]
+        for idx, (hk, name, desc, color) in enumerate(mode_rows):
+            ry = modes_box[1] + 15 + idx * 22
+            cv.create_text(pad + 12, ry, text=hk, anchor="w", fill=color, font=("Consolas", 8, "bold"))
+            cv.create_text(pad + 98, ry, text=name, anchor="w", fill=self.TEXT, font=("Segoe UI", 8, "bold"))
+            cv.create_text(pad + 170, ry, text=f"• {desc}", anchor="w", fill=self.TEXT3, font=("Segoe UI", 8))
+
+        # -- Статистика за сегодня --
+        dict_count, edit_count, total_sec = self._get_stats() if self._get_stats is not None else (0, 0, 0.0)
+        minutes = total_sec / 60.0
+        sx = pad
+        cv.create_text(sx, y_stats + 8, text=t("today_label", lang), anchor="w", fill=self.TEXT3, font=("Segoe UI", 7, "bold"))
+        cv.create_text(
+            sx + 56,
+            y_stats + 8,
+            text=f"● {dict_count} {t('today_dictations', lang)}",
+            anchor="w",
+            fill=self.GREEN,
+            font=("Segoe UI", 8, "bold"),
         )
-        win.geometry(f"{win_w}x{win_h}+{x}+{y_start}")
-        self._animate_in(win, x, win_w, win_h, y_end, y_start, 0)
+        cv.create_text(
+            sx + 146,
+            y_stats + 8,
+            text=f"● {edit_count} {t('today_ai_actions', lang)}",
+            anchor="w",
+            fill=self.PURPLE,
+            font=("Segoe UI", 8, "bold"),
+        )
+        cv.create_text(
+            w - pad,
+            y_stats + 8,
+            text=f"● {minutes:.1f} {t('today_saved', lang)}",
+            anchor="e",
+            fill=self.AMBER,
+            font=("Segoe UI", 8, "bold"),
+        )
 
-        # Автозакрытие по клику вне панели (FocusOut) и по Escape
+        # -- Разделитель 1 --
+        cv.create_line(pad, y_div1 + 4, w - pad, y_div1 + 4, fill="#2a344c")
+
+        # -- История --
+        cv.create_text(pad, y_hist_hdr + 8, text=t("history_title", lang), anchor="w", fill=self.TEXT3, font=("Segoe UI", 8, "bold"))
+        cv.create_text(w - pad, y_hist_hdr + 8, text=t("history_hint", lang), anchor="e", fill=self.TEXT3, font=("Segoe UI", 7))
+
+        if logs:
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            for idx, entry in enumerate(reversed(logs)):
+                ry = y_hist_start + idx * row_h
+                row_tag = f"hist_row_{idx}"
+                hit_rect = cv.create_rectangle(pad - 4, ry, w - pad + 4, ry + row_h - 1, fill="", outline="", tags=(row_tag,))
+
+                is_today = entry.get("date") == today_str
+                time_s = str(entry.get("time", ""))
+                date_s = str(entry.get("date", ""))
+                time_disp = time_s[:5] if is_today else f"{date_s[5:]} {time_s[:5]}"
+                cv.create_text(pad, ry + 10, text=time_disp, anchor="w", fill=self.TEXT3, font=("Consolas", 8), tags=(row_tag,))
+
+                etype = entry.get("type")
+                text_x = pad + (66 if is_today else 96)
+                if etype == "lookup":
+                    cv.create_text(text_x - 24, ry + 10, text="✦", anchor="w", fill=self.ACCENT, font=("Segoe UI", 8, "bold"), tags=(row_tag,))
+                    preview = f"{entry.get('prompt', '')} → {entry.get('text', '')}" if entry.get("prompt") else str(entry.get("text", ""))
+                elif etype == "edit":
+                    cv.create_text(text_x - 24, ry + 10, text="✦", anchor="w", fill=self.PURPLE, font=("Segoe UI", 8, "bold"), tags=(row_tag,))
+                    preview = f"«{entry.get('prompt', '')}» → {entry.get('text', '')}" if entry.get("prompt") else str(entry.get("text", ""))
+                else:
+                    dur_val = float(entry.get("duration", 0) or 0)
+                    if dur_val > 0:
+                        cv.create_text(text_x - 6, ry + 10, text=f"{dur_val:.0f}s", anchor="e", fill="#fb923c", font=("Consolas", 8), tags=(row_tag,))
+                    preview = str(entry.get("text", ""))
+
+                max_chars = 40 if is_today else 33
+                if len(preview) > max_chars:
+                    preview = preview[:max_chars] + "\u2026"
+                txt_id = cv.create_text(text_x, ry + 10, text=preview, anchor="w", fill=self.TEXT2, font=("Segoe UI", 8), tags=(row_tag,))
+
+                full_text = str(entry.get("text", ""))
+
+                def _make_copy_cb(txt=full_text, tid=txt_id, rect=hit_rect):
+                    def _cb(_e) -> None:
+                        self._copy_text(txt)
+                        try:
+                            cv.itemconfigure(tid, fill=self.GREEN)
+                            cv.itemconfigure(rect, outline=self.GREEN)
+                            win.after(
+                                350,
+                                lambda: (
+                                    cv.itemconfigure(tid, fill=self.TEXT2),
+                                    cv.itemconfigure(rect, outline=""),
+                                )
+                                if win.winfo_exists()
+                                else None,
+                            )
+                        except Exception:
+                            pass
+                    return _cb
+
+                cv.tag_bind(row_tag, "<Button-1>", _make_copy_cb())
+                cv.tag_bind(row_tag, "<Enter>", lambda _e, tid=txt_id: (cv.itemconfigure(tid, fill=self.TEXT), cv.configure(cursor="hand2")))
+                cv.tag_bind(row_tag, "<Leave>", lambda _e, tid=txt_id: (cv.itemconfigure(tid, fill=self.TEXT2), cv.configure(cursor="")))
+        else:
+            cv.create_text(pad, y_hist_start + 10, text=t("history_empty", lang), anchor="w", fill=self.TEXT3, font=("Segoe UI", 8))
+
+        # -- Разделитель 2 --
+        cv.create_line(pad, y_div2 + 4, w - pad, y_div2 + 4, fill="#2a344c")
+
+        # -- Движки (STT & SLM) --
+        cv.create_text(pad, y_eng_hdr + 6, text=t("engines_title", lang), anchor="w", fill=self.TEXT3, font=("Segoe UI", 8, "bold"))
+
+        def _bind_canvas_button(
+            box: tuple[int, int, int, int],
+            label: str,
+            fg: str,
+            command: Optional[Callable[[], None]],
+            tag: str,
+        ) -> None:
+            cx = (box[0] + box[2]) // 2
+            cy = (box[1] + box[3]) // 2
+            cv.create_rectangle(box[0], box[1], box[2], box[3], fill="", outline="", tags=(tag,))
+            tid = cv.create_text(cx, cy, text=label, anchor="center", fill=fg, font=("Segoe UI", 8, "bold"), tags=(tag,))
+            if command is not None:
+                cv.tag_bind(tag, "<Button-1>", lambda _e: command())
+                cv.tag_bind(tag, "<Enter>", lambda _e, i=tid: (cv.itemconfigure(i, fill="#ffffff"), cv.configure(cursor="hand2")))
+                cv.tag_bind(tag, "<Leave>", lambda _e, i=tid, c=fg: (cv.itemconfigure(i, fill=c), cv.configure(cursor="")))
+
+        asr_cmd = (lambda tgt=eng_ui["asr_target"]: (self._on_select_engine(tgt), self.close())) if eng_ui["asr_target"] else None
+        _bind_canvas_button(asr_box, eng_ui["asr_text"], eng_ui["asr_fg"], asr_cmd, "btn_asr")
+        _bind_canvas_button(slm_box, slm_text, slm_fg, self._on_toggle_slm if can_toggle_slm else None, "btn_slm")
+
+        # -- Личный словарь --
+        if has_vocab and self._on_add_vocabulary_term is not None:
+            vocab_cnt = int(self._get_vocabulary_count()) if self._get_vocabulary_count is not None else 0
+            vocab_title_id = cv.create_text(
+                pad,
+                y_vocab_hdr + 6,
+                text=t("vocab_title", lang, count=vocab_cnt),
+                anchor="w",
+                fill=self.TEXT3,
+                font=("Segoe UI", 8, "bold"),
+            )
+            vocab_status_id = cv.create_text(
+                w - pad,
+                y_vocab_hdr + 6,
+                text=t("vocab_hint", lang),
+                anchor="e",
+                fill=self.TEXT3,
+                font=("Segoe UI", 7),
+            )
+
+            entry_w = inner_w - vocab_btn_w - 8
+            vocab_entry = tk.Entry(
+                win,
+                font=("Segoe UI", 9),
+                bg=self.ENTRY_BG,
+                fg=self.TEXT,
+                insertbackground=self.ACCENT,
+                relief=tk.FLAT,
+                highlightthickness=1,
+                highlightbackground=self.ENTRY_BORDER,
+                highlightcolor=self.ACCENT,
+            )
+            cv.create_window(pad, y_vocab_row, anchor="nw", width=entry_w, height=26, window=vocab_entry)
+
+            def _submit_vocab(_e=None) -> None:
+                raw = vocab_entry.get().strip()
+                if not raw or self._on_add_vocabulary_term is None:
+                    return
+                added = self._on_add_vocabulary_term(raw)
+                vocab_entry.delete(0, tk.END)
+                new_cnt = int(self._get_vocabulary_count()) if self._get_vocabulary_count is not None else vocab_cnt
+                cv.itemconfigure(vocab_title_id, text=t("vocab_title", lang, count=new_cnt))
+                if added > 0:
+                    cv.itemconfigure(vocab_status_id, text=t("vocab_added", lang, count=added), fill=self.GREEN)
+                else:
+                    cv.itemconfigure(vocab_status_id, text=t("vocab_exists", lang), fill=self.AMBER)
+                try:
+                    win.after(
+                        1500,
+                        lambda: cv.itemconfigure(vocab_status_id, text=t("vocab_hint", lang), fill=self.TEXT3)
+                        if win.winfo_exists()
+                        else None,
+                    )
+                except Exception:
+                    pass
+
+            vocab_entry.bind("<Return>", _submit_vocab)
+            _bind_canvas_button(vocab_btn_box, t("vocab_add_btn", lang), self.ACCENT, _submit_vocab, "btn_vocab_add")
+
+        # -- Нижние кнопки действий --
+        for idx, (lbl, cmd, _fill, _out) in enumerate(action_specs):
+            fg_col = self.GREEN if (idx == 0 and calm_on) else self.TEXT
+            _bind_canvas_button(action_boxes[idx], lbl, fg_col, cmd, f"btn_action_{idx}")
+
+        # -- Позиционирование и плавная анимация --
+        win.geometry(f"{w}x{h}+{x}+{y_start}")
+        self._animate_in(win, x, w, h, y_end, y_start, 0)
+
+        # -- Автозакрытие по клику вне панели и по Escape --
         self._allow_blur_close = False
 
         def _arm_blur_close() -> None:
