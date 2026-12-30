@@ -12,12 +12,12 @@ Press `Ctrl+Alt+D`, speak naturally, press again — clean text is pasted into t
 ![Dicto Dictation Demo](assets/demo-dictation.gif)
 
 ### 2. Voice Edit (`Ctrl+Alt+F`)
-Select any text, press `Ctrl+Alt+F`, and give a voice instruction (rewrite, fix tone, refactor) powered by local Qwen 2.5.
+Select text in any editor or app, press `Ctrl+Alt+F`, and ask to fix it or change the style (rewrite, polish tone, refactor) powered by local Qwen 2.5.
 
 ![Dicto Voice Edit Demo](assets/demo-voice-edit.gif)
 
 ### 3. AI Lookup (`Ctrl+Alt+T`)
-Select an error, code snippet, or foreign text, press `Ctrl+Alt+T`, and ask a question — the answer appears in a floating card while preserving your clipboard.
+Select any text in any app or interface, press `Ctrl+Alt+T`, and ask to explain or translate it — the answer appears in a floating card while preserving your clipboard.
 
 ![Dicto AI Lookup Demo](assets/demo-ai-lookup.gif)
 
