@@ -10,6 +10,7 @@ from dicto.modes.common import (
     is_slm_ready,
     notify_slm_unavailable,
     paste_text_with_snapshot,
+    resolve_restore_delay_sec,
 )
 from dicto.platform import ClipboardSnapshot, PlatformAdapter, SoundCue
 from dicto.state import AppState, DictationMode, VoiceEditContext
@@ -66,6 +67,7 @@ def complete_voice_edit(
     platform: PlatformAdapter,
     on_history: Optional[Callable[[str, float, str], None]] = None,
     duration: float = 0.0,
+    config: Optional[dict[str, Any]] = None,
 ) -> Optional[str]:
     """Применяет инструкцию к выделенному тексту и возвращает исходный буфер при отмене/сбое."""
     with state.recording_lock:
@@ -88,6 +90,7 @@ def complete_voice_edit(
             target_hwnd=ctx.target_hwnd,
             platform=platform,
             snapshot=snapshot,
+            restore_delay_sec=resolve_restore_delay_sec(config),
         )
         if on_history is not None:
             on_history(f"{instruction} -> {transformed}", duration, "VOICE_EDIT")

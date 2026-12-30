@@ -1,0 +1,124 @@
+"""Регрессионные тесты задержки восстановления буфера, парсинга истории и геометрии Dashboard."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+from dicto.logging_setup import get_recent_logs, get_today_stats
+from dicto.modes.common import (
+    DEFAULT_CLIPBOARD_RESTORE_DELAY_SEC,
+    paste_text_with_snapshot,
+    resolve_restore_delay_sec,
+)
+from dicto.platform import ClipboardSnapshot, Rect
+from dicto.ui.dashboard import compute_dashboard_geometry
+
+
+class _RecordingPlatform:
+    def __init__(self, events: list[tuple]) -> None:
+        self.events = events
+
+    def snapshot_clipboard(self) -> ClipboardSnapshot:
+        self.events.append(("snapshot",))
+        return ClipboardSnapshot(text="OLD_CLIP", is_non_text=False)
+
+    def clipboard_copy(self, text: str) -> bool:
+        self.events.append(("copy", text))
+        return True
+
+    def paste_into_window(self, hwnd=None) -> bool:
+        self.events.append(("paste", hwnd))
+        return True
+
+    def restore_clipboard(self, snapshot: ClipboardSnapshot) -> bool:
+        self.events.append(("restore", snapshot.text))
+        return True
+
+    def play_cue(self, cue) -> None:
+        self.events.append(("cue", cue))
+
+
+def test_paste_waits_before_restoring_clipboard():
+    events: list[tuple] = []
+    plat = _RecordingPlatform(events)
+
+    def fake_sleep(sec: float) -> None:
+        events.append(("sleep", round(sec, 4)))
+
+    with patch("dicto.modes.common.time.sleep", side_effect=fake_sleep):
+        ok = paste_text_with_snapshot("Надиктованный текст", target_hwnd=123, platform=plat)
+
+    assert ok is True
+    assert events[0] == ("snapshot",)
+    assert events[1] == ("copy", "Надиктованный текст")
+    assert events[2][0] == "sleep" and events[2][1] > 0
+    assert events[3] == ("paste", 123)
+    assert events[4] == ("sleep", round(DEFAULT_CLIPBOARD_RESTORE_DELAY_SEC, 4))
+    assert events[4][1] > 0
+    assert events[5] == ("restore", "OLD_CLIP")
+
+
+def test_resolve_restore_delay_from_config():
+    assert resolve_restore_delay_sec(None) == DEFAULT_CLIPBOARD_RESTORE_DELAY_SEC
+    assert resolve_restore_delay_sec({"post_processor": {"voice_edit": {"clipboard_restore_delay_ms": 180}}}) == 0.18
+    assert resolve_restore_delay_sec({"post_processor": {"voice_edit": {"clipboard_restore_delay_ms": -5}}}) == 0.0
+
+
+def test_history_stats_and_logs_merge_legacy_and_new(tmp_path: Path):
+    legacy = tmp_path / "whisper-history.log"
+    legacy.write_text(
+        "\n".join(
+            [
+                "[2026-12-30 09:00:00] [DEBUG] ignore me",
+                "[2026-12-30 10:00:00] (5.5s) Привет из старого лога",
+                "[2026-12-30 10:05:00] [VOICE-EDIT] 'плохо' + 'исправь' -> 'хорошо'",
+                "[2026-12-30 10:10:00] [AI-LOOKUP] 'hello' + 'переведи' -> 'привет'",
+                "[2026-12-29 22:00:00] Вчерашняя запись без длительности",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    new_log = tmp_path / "dicto-history.log"
+    new_log.write_text(
+        "\n".join(
+            [
+                "[2026-12-30 13:27:54] [DICTATION] (4.5s) Новая диктовка",
+                "[2026-12-30 13:28:00] [VOICE_EDIT] (2.0s) сделай короче -> Кратко",
+                "[2026-12-30 13:29:00] [AI_LOOKUP] (1.0s) explain -> Объяснение",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    dict_cnt, edit_cnt, total_sec = get_today_stats(tmp_path, today_str="2026-12-30")
+    assert dict_cnt == 2
+    assert edit_cnt == 4
+    # 5.5 + 4.5 (dict) + 40 + 40 (edit) + 30 + 30 (lookup) = 150.0
+    assert abs(total_sec - 150.0) < 1e-6
+
+    recent = get_recent_logs(tmp_path, max_entries=12)
+    assert len(recent) == 7
+    assert recent[0]["text"] == "Вчерашняя запись без длительности"
+    assert recent[-1]["type"] == "lookup"
+    assert recent[-1]["prompt"] == "explain"
+    assert recent[-1]["text"] == "Объяснение"
+
+
+def test_dashboard_geometry_bottom_right_above_tray():
+    wa = Rect(left=0, top=0, right=1920, bottom=1032)
+    x, y_end, y_start = compute_dashboard_geometry(410, 560, 1920, 1080, work_area=wa)
+    assert x == 1920 - 410 - 18
+    assert y_end == 1032 - 560 - 12
+    assert y_start == y_end + 20
+
+    x2, y_end2, y_start2 = compute_dashboard_geometry(410, 560, 1920, 1080, work_area=None)
+    assert x2 == 1920 - 410 - 18
+    assert y_end2 == 1080 - 560 - 52
+    assert y_start2 == y_end2 + 20
+
+    # Clamp для маленького экрана
+    xc, yc, ys = compute_dashboard_geometry(500, 700, 400, 400, work_area=Rect(0, 0, 400, 380))
+    assert xc == 0
+    assert yc == 0
+    assert ys == 20

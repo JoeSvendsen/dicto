@@ -253,6 +253,7 @@ class Win32Platform(PlatformAdapter):
                 return False
             time.sleep(PASTE_SETTLE_DELAY_SEC)
         self.release_modifiers(("alt",))
+        time.sleep(0.015)
         self.send_hotkey("ctrl+v")
         return True
 

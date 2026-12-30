@@ -5,7 +5,12 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Optional
 
-from dicto.modes.common import begin_mode_or_warn, paste_text_with_snapshot, process_dictation_text
+from dicto.modes.common import (
+    begin_mode_or_warn,
+    paste_text_with_snapshot,
+    process_dictation_text,
+    resolve_restore_delay_sec,
+)
 from dicto.platform import PlatformAdapter, SoundCue
 from dicto.state import AppState, DictationMode
 
@@ -39,7 +44,12 @@ def complete_dictation(
         final_text = process_dictation_text(raw_text, state, config=config)
         with state.recording_lock:
             target_hwnd = state.target_window
-        paste_text_with_snapshot(final_text, target_hwnd=target_hwnd, platform=platform)
+        paste_text_with_snapshot(
+            final_text,
+            target_hwnd=target_hwnd,
+            platform=platform,
+            restore_delay_sec=resolve_restore_delay_sec(config),
+        )
         if on_history is not None:
             on_history(final_text, duration, "DICTATION")
         return final_text

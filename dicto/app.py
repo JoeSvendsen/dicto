@@ -17,6 +17,7 @@ from dicto.config import load_config, save_config
 from dicto.constants import (
     APP_NAME,
     APP_VERSION,
+    HISTORY_LOG_FILENAME,
     IPC_HOST,
     IPC_PORT,
     LOG_FILENAME,
@@ -24,7 +25,13 @@ from dicto.constants import (
     SINGLE_INSTANCE_MUTEX_NAME,
 )
 from dicto.hardware import detect_hardware, resolve_slm_gpu_layers, resolve_whisper_device
-from dicto.logging_setup import append_history_log, setup_logging
+from dicto.logging_setup import (
+    LEGACY_HISTORY_LOG_FILENAME,
+    append_history_log,
+    get_recent_logs,
+    get_today_stats,
+    setup_logging,
+)
 from dicto.modes import (
     complete_ai_lookup,
     complete_dictation,
@@ -191,12 +198,53 @@ class DictoApp:
             except Exception as exc:
                 logger.debug("Ошибка остановки аудиопотока: %s", exc)
 
+    def _update_tray_icon(self, color_hex: str, title: Optional[str] = None) -> None:
+        if self.tray_icon is None:
+            return
+        try:
+            self.tray_icon.icon = create_status_icon(color_hex)
+            if title is not None:
+                self.tray_icon.title = title
+        except Exception:
+            pass
+
+    def _set_overlay_color(self, color_hex: str) -> None:
+        if self.overlay is not None and hasattr(self.overlay, "set_theme_color"):
+            try:
+                self.overlay.set_theme_color(color_hex)
+            except Exception:
+                pass
+
+    def _get_slm_info(self) -> dict[str, Any]:
+        pp_cfg = self.config.get("post_processor", {})
+        enabled = bool(pp_cfg.get("enabled", False)) and str(pp_cfg.get("mode", "rules_only")) != "rules_only"
+        return {
+            "enabled": enabled,
+            "model": str(pp_cfg.get("model", "qwen2.5-1.5b")),
+        }
+
+    def _on_toggle_slm(self) -> None:
+        pp_cfg = self.config.setdefault("post_processor", {})
+        curr_model = str(pp_cfg.get("model", "qwen2.5-1.5b")).lower()
+        is_15b = "1.5b" in curr_model
+        if is_15b:
+            pp_cfg["model"] = "qwen2.5-0.5b"
+            pp_cfg["model_path"] = "models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+        else:
+            pp_cfg["model"] = "qwen2.5-1.5b"
+            pp_cfg["model_path"] = "models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+        save_config(self.data_dir, self.config, target_path=self.config_path)
+        self._on_restart()
+
     def _on_hotkey_dictation(self) -> None:
         if self.state.recording and self.state.current_mode == DictationMode.DICTATION:
             self._stop_and_dispatch()
         elif start_dictation(self.state, self.platform):
             if not self._start_audio_stream():
                 self.state.finish_mode(DictationMode.DICTATION)
+                return
+            self._set_overlay_color("#00ff66")
+            self._update_tray_icon("#ef4444", f"{APP_NAME} — Запись...")
 
     def _on_hotkey_voice_edit(self) -> None:
         if self.state.recording and self.state.current_mode == DictationMode.VOICE_EDIT:
@@ -204,6 +252,9 @@ class DictoApp:
         elif start_voice_edit(self.state, self.platform, config=self.config, on_notify=self._notify):
             if not self._start_audio_stream():
                 self.state.finish_mode(DictationMode.VOICE_EDIT)
+                return
+            self._set_overlay_color("#8b5cf6")
+            self._update_tray_icon("#ef4444", f"{APP_NAME} — Voice Edit...")
 
     def _on_hotkey_ai_lookup(self) -> None:
         if self.state.recording and self.state.current_mode == DictationMode.AI_LOOKUP:
@@ -212,6 +263,8 @@ class DictoApp:
             if not self._start_audio_stream():
                 self.state.finish_mode(DictationMode.AI_LOOKUP)
                 return
+            self._set_overlay_color("#00d2ff")
+            self._update_tray_icon("#ef4444", f"{APP_NAME} — AI Lookup...")
             with self.state.recording_lock:
                 ctx = self.state.active_ai_lookup_context
             if ctx is not None:
@@ -237,7 +290,7 @@ class DictoApp:
                 if mode == DictationMode.DICTATION:
                     complete_dictation(raw_text, self.state, self.platform, config=self.config, on_history=on_hist, duration=dur)
                 elif mode == DictationMode.VOICE_EDIT:
-                    complete_voice_edit(raw_text, self.state, self.platform, on_history=on_hist, duration=dur)
+                    complete_voice_edit(raw_text, self.state, self.platform, on_history=on_hist, duration=dur, config=self.config)
                 elif mode == DictationMode.AI_LOOKUP:
                     default_act = self.config.get("post_processor", {}).get("ai_lookup", {}).get("default_action", "Переведи на русский язык")
                     result = complete_ai_lookup(raw_text, self.state, self.platform, default_action=default_act, on_history=on_hist, duration=dur)
@@ -263,6 +316,7 @@ class DictoApp:
                     self._schedule_ui(_show_err)
             finally:
                 self.state.finish_mode(mode)
+                self._update_tray_icon("#10b981", APP_NAME)
 
         self._prune_bg_threads()
         t = threading.Thread(target=_worker, daemon=True, name="dicto-mode-worker")
@@ -271,13 +325,17 @@ class DictoApp:
 
     def _on_select_engine(self, engine_name: str) -> None:
         def _switch() -> None:
-            ok = self.engine_manager.switch_engine(engine_name, self.config)
-            if ok:
-                self.config["engine"] = engine_name
-                save_config(self.data_dir, self.config, target_path=self.config_path)
-                self._notify(APP_NAME, f"Активный движок: {engine_name}")
-            else:
-                self._notify(APP_NAME, f"Не удалось переключить движок на {engine_name}", "warning")
+            self._update_tray_icon("#f59e0b", f"{APP_NAME} — Переключение на {engine_name}...")
+            try:
+                ok = self.engine_manager.switch_engine(engine_name, self.config)
+                if ok:
+                    self.config["engine"] = engine_name
+                    save_config(self.data_dir, self.config, target_path=self.config_path)
+                    self._notify(APP_NAME, f"Активный движок: {engine_name}")
+                else:
+                    self._notify(APP_NAME, f"Не удалось переключить движок на {engine_name}", "warning")
+            finally:
+                self._update_tray_icon("#10b981", APP_NAME)
 
         self._prune_bg_threads()
         t = threading.Thread(target=_switch, daemon=True, name="dicto-engine-switch")
@@ -288,6 +346,13 @@ class DictoApp:
         cur = bool(self.config.get("ui", {}).get("calm_mode", False))
         self.config.setdefault("ui", {})["calm_mode"] = not cur
         save_config(self.data_dir, self.config, target_path=self.config_path)
+
+    def _on_open_history_log(self) -> None:
+        for name in (HISTORY_LOG_FILENAME, LEGACY_HISTORY_LOG_FILENAME, LOG_FILENAME):
+            candidate = self.data_dir / name
+            if candidate.exists():
+                self.platform.open_path(candidate)
+                return
 
     def _on_open_logs(self) -> None:
         log_path = self.data_dir / LOG_FILENAME
@@ -401,8 +466,15 @@ class DictoApp:
                         get_calm_mode=lambda: bool(self.config.get("ui", {}).get("calm_mode", False)),
                         on_select_engine=self._on_select_engine,
                         on_toggle_calm=self._on_toggle_calm,
-                        on_open_logs=self._on_open_logs,
+                        on_open_logs=self._on_open_history_log,
                         on_quit=self.shutdown,
+                        platform=self.platform,
+                        get_stats=lambda: get_today_stats(self.data_dir),
+                        get_recent_logs=lambda: get_recent_logs(self.data_dir, 12),
+                        get_slm_info=self._get_slm_info,
+                        is_switching_engine=lambda: self.state.is_switching_engine,
+                        on_toggle_slm=self._on_toggle_slm,
+                        on_restart=self._on_restart,
                     )
                 self._dashboard.toggle()
 
@@ -428,6 +500,23 @@ class DictoApp:
                 on_quit=self.shutdown,
             )
             self.tray_icon = pystray.Icon(APP_NAME, create_status_icon("#10b981"), APP_NAME, menu)
+            # Левый клик по иконке трея открывает/закрывает Dashboard
+            if hasattr(self.tray_icon, "_on_notify"):
+                orig_on_notify = self.tray_icon._on_notify
+
+                def _patched_on_notify(wparam, lparam):
+                    if lparam == 0x0202:  # WM_LBUTTONUP
+                        if self.overlay is not None:
+                            self.overlay.request_dashboard_toggle()
+                    else:
+                        orig_on_notify(wparam, lparam)
+
+                self.tray_icon._on_notify = _patched_on_notify
+                handlers = getattr(self.tray_icon, "_message_handlers", None)
+                if isinstance(handlers, dict):
+                    for msg_id, handler in list(handlers.items()):
+                        if handler == orig_on_notify:
+                            handlers[msg_id] = _patched_on_notify
             self.platform.play_cue(SoundCue.READY)
             self.tray_icon.run()
             return 0

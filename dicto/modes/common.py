@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Callable, Optional
 
 from dicto.platform import ClipboardSnapshot, PlatformAdapter, SoundCue
@@ -10,6 +11,21 @@ from dicto.postprocess.rules import apply_rules_pipeline
 from dicto.state import AppState, DictationMode
 
 logger = logging.getLogger("dicto.modes")
+
+DEFAULT_CLIPBOARD_RESTORE_DELAY_SEC = 0.25
+CLIPBOARD_COPY_SETTLE_SEC = 0.02
+
+
+def resolve_restore_delay_sec(config: Optional[dict[str, Any]] = None) -> float:
+    """Читает задержку восстановления буфера обмена из конфига (мс -> сек)."""
+    ve_cfg = (config or {}).get("post_processor", {}).get("voice_edit", {})
+    if isinstance(ve_cfg, dict) and "clipboard_restore_delay_ms" in ve_cfg:
+        try:
+            ms = float(ve_cfg["clipboard_restore_delay_ms"])
+            return max(0.0, ms / 1000.0)
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_CLIPBOARD_RESTORE_DELAY_SEC
 
 
 def is_slm_ready(state: AppState) -> bool:
@@ -62,6 +78,7 @@ def paste_text_with_snapshot(
     target_hwnd: int,
     platform: PlatformAdapter,
     snapshot: Optional[ClipboardSnapshot] = None,
+    restore_delay_sec: float = DEFAULT_CLIPBOARD_RESTORE_DELAY_SEC,
 ) -> bool:
     """Вставляет текст через безопасный снимок/восстановление буфера и Focus Guard."""
     if not text:
@@ -71,12 +88,17 @@ def paste_text_with_snapshot(
         logger.warning("Не удалось скопировать результат в буфер обмена.")
         platform.play_cue(SoundCue.ERROR)
         return False
+    if restore_delay_sec > 0:
+        time.sleep(CLIPBOARD_COPY_SETTLE_SEC)
     ok = platform.paste_into_window(hwnd=target_hwnd if target_hwnd > 0 else None)
     if not ok:
         platform.play_cue(SoundCue.WARNING)
         # Оставляем результат в буфере, чтобы пользователь мог вставить вручную
         return False
-    # Восстанавливаем исходный буфер только если он был текстовым или не-текстовым (без затирания)
+    # Ждём, пока целевое приложение асинхронно считает вставляемый текст из буфера
+    if restore_delay_sec > 0:
+        time.sleep(restore_delay_sec)
+    # Восстанавливаем исходный буфер только если он был текстовым (без затирания не-текстового)
     if not saved.is_non_text and saved.text is not None:
         platform.restore_clipboard(saved)
     return True
