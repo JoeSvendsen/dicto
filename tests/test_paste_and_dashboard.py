@@ -148,3 +148,16 @@ def test_normalize_speech_level_boosts_quiet_speech_and_ignores_silence():
     assert gain_l == 1.0
     assert 0.59 <= float(np.max(np.abs(out_l))) <= 0.61
 
+
+def test_build_system_prompt_injects_deduped_vocabulary():
+    from dicto.postprocess.prompts import DEFAULT_SYSTEM_PROMPT, build_system_prompt
+
+    assert build_system_prompt(DEFAULT_SYSTEM_PROMPT, []) == DEFAULT_SYSTEM_PROMPT
+    assert build_system_prompt(DEFAULT_SYSTEM_PROMPT, None) == DEFAULT_SYSTEM_PROMPT
+
+    prompt = build_system_prompt(DEFAULT_SYSTEM_PROMPT, ["Dicto", "TinyASR", "dicto", " start_dicto.bat "])
+    assert "СЛОВАРЬ ТЕРМИНОВ ПОЛЬЗОВАТЕЛЯ" in prompt
+    assert "Dicto, TinyASR, start_dicto.bat" in prompt
+    assert prompt.count("Dicto") == 1
+
+

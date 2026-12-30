@@ -85,6 +85,7 @@ def default_config() -> dict[str, Any]:
             "spoken_punctuation": dict(DEFAULT_SPOKEN_PUNCTUATION),
             "word_corrections": {},
             "project_terms": [],
+            "vocabulary": [],
             "hallucination_phrases": list(DEFAULT_HALLUCINATION_PHRASES),
         },
         "post_processor": {

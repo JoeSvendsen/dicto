@@ -21,6 +21,7 @@ from dicto.postprocess.prompts import (
     DEFAULT_SYSTEM_PROMPT,
     LOOKUP_SYSTEM_PROMPT,
     TRANSFORMATION_SYSTEM_PROMPT,
+    build_system_prompt,
     calculate_lookup_max_tokens,
     sanitize_lookup_response,
     sanitize_transformation_response,
@@ -79,7 +80,20 @@ class SmartPostProcessor:
         self.max_tokens = max_tokens
         self.config = config or {}
         cfg_prompt = self.config.get("system_prompt")
-        self.system_prompt = system_prompt or (cfg_prompt if cfg_prompt else DEFAULT_SYSTEM_PROMPT)
+        base_prompt = system_prompt or (cfg_prompt if cfg_prompt else DEFAULT_SYSTEM_PROMPT)
+        vocab = self.config.get("vocabulary")
+        if isinstance(vocab, str):
+            vocab = [part.strip() for part in vocab.split(",") if part.strip()]
+        deduped_vocab: list[str] = []
+        seen_vocab: set[str] = set()
+        if isinstance(vocab, (list, tuple)):
+            for item in vocab:
+                term = str(item or "").strip()
+                if term and term.lower() not in seen_vocab:
+                    seen_vocab.add(term.lower())
+                    deduped_vocab.append(term)
+        self.vocabulary: list[str] = deduped_vocab
+        self.system_prompt = build_system_prompt(base_prompt, self.vocabulary)
         self.min_overlap_ratio = min_overlap_ratio
         self.device = str(self.config.get("device", "auto"))
         self.n_threads = self.config.get("n_threads", None)
@@ -254,6 +268,8 @@ class SmartPostProcessor:
             return self._apply_det_rules(raw_text)
 
         text_clean = raw_text.strip()
+        if self._compiled_terms:
+            text_clean = apply_project_terms(text_clean, self._compiled_terms)
         words = text_clean.split()
         if len(words) == 1 and not text_clean.endswith("?"):
             return self._apply_det_rules(raw_text)
@@ -386,6 +402,27 @@ def create_post_processor(config: Optional[dict] = None) -> SmartPostProcessor:
         sp_cfg["ai_lookup"] = cfg["ai_lookup"]
     if isinstance(cfg.get("text_rules"), dict) and "project_terms" in cfg["text_rules"]:
         sp_cfg.setdefault("project_terms", cfg["text_rules"]["project_terms"])
+
+    # Собираем общий словарь терминов из text_rules.vocabulary, whisper.initial_prompt и project_terms
+    vocab_terms: list[str] = []
+    if isinstance(cfg.get("text_rules"), dict):
+        raw_vocab = cfg["text_rules"].get("vocabulary")
+        if isinstance(raw_vocab, list):
+            vocab_terms.extend(str(x).strip() for x in raw_vocab if str(x).strip())
+        elif isinstance(raw_vocab, str):
+            vocab_terms.extend(p.strip() for p in raw_vocab.split(",") if p.strip())
+    if isinstance(cfg.get("whisper"), dict):
+        init_prompt = str(cfg["whisper"].get("initial_prompt") or "").strip()
+        if init_prompt:
+            vocab_terms.extend(p.strip() for p in init_prompt.split(",") if p.strip())
+    if isinstance(sp_cfg.get("project_terms"), list):
+        for item in sp_cfg["project_terms"]:
+            if isinstance(item, (list, tuple)) and len(item) == 2 and str(item[1]).strip():
+                vocab_terms.append(str(item[1]).strip())
+            elif isinstance(item, dict) and str(item.get("replacement", "")).strip():
+                vocab_terms.append(str(item["replacement"]).strip())
+    if vocab_terms:
+        sp_cfg.setdefault("vocabulary", vocab_terms)
 
     enabled = bool(sp_cfg.get("enabled", False))
     mode = str(sp_cfg.get("mode", "slm" if enabled else "rules_only")).strip().lower()

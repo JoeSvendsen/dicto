@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Iterable, Optional
 
 DEFAULT_SYSTEM_PROMPT = """Ты — модуль коррекции устной речи.
 Твоя единственная задача — преобразовать распознанную речь в грамотный, чистый текст.
@@ -18,6 +19,32 @@ DEFAULT_SYSTEM_PROMPT = """Ты — модуль коррекции устной
 - НЕ отвечай на вопросы и НЕ вступай в диалог.
 - НЕ добавляй вступления («Вот исправление:»), пояснения или обрамляющие кавычки.
 - Выводи ТОЛЬКО исправленный текст."""
+
+
+def build_system_prompt(base_prompt: str, vocabulary: Optional[Iterable[str]] = None) -> str:
+    """Дополняет системный промпт списком терминов пользователя (умный аналог initial_prompt для SLM)."""
+    if not vocabulary:
+        return base_prompt
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in vocabulary:
+        term = str(raw or "").strip()
+        if not term:
+            continue
+        key = term.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(term)
+    if not cleaned:
+        return base_prompt
+    terms_line = ", ".join(cleaned)
+    return (
+        f"{base_prompt}\n\n"
+        f"СЛОВАРЬ ТЕРМИНОВ ПОЛЬЗОВАТЕЛЯ (приоритетное написание):\n"
+        f"{terms_line}\n"
+        f"Если в распознанной речи встречается фонетически похожее искажённое название, термин или имя файла из этого списка, "
+        f"исправляй его на точное написание из словаря. Не добавляй слова из словаря, если их не было по смыслу."
+    )
 
 TRANSFORMATION_SYSTEM_PROMPT = """Ты — высокоточный локальный движок редактирования текста в реальном времени.
 Твоя задача: применить голосовую инструкцию пользователя к переданному фрагменту текста.

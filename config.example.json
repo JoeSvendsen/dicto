@@ -11,7 +11,7 @@
     "model_dir": "models/tinyasr",
     "langs": "ru,en",
     "threads": null,
-    "beam": 0
+    "beam": 4
   },
   "hotkeys": {
     "dictation": "ctrl+alt+d",
@@ -20,6 +20,8 @@
   },
   "audio": {
     "sample_rate": 16000,
+    "input_device": null,
+    "auto_gain": true,
     "short_text_max_words": 3,
     "pause_period_threshold": 0.4
   },
@@ -37,6 +39,7 @@
     },
     "word_corrections": {},
     "project_terms": [],
+    "vocabulary": [],
     "hallucination_phrases": [
       "редактор субтитров",
       "[музыка]",
