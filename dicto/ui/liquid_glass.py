@@ -241,12 +241,16 @@ class GlassSessionRenderer:
     ) -> None:
         self.width = max(1, int(width))
         self.height = max(1, int(height))
-        self.half_w = max(1, self.width // 2)
-        self.half_h = max(1, self.height // 2)
-        self.quarter_w = max(1, self.width // 4)
-        self.quarter_h = max(1, self.height // 4)
-        self.blur_center_radius = max(1.0, blur_radius * 0.25)
-        self.blur_edge_radius = max(1.0, blur_radius * 0.14)
+        # Ограничиваем рабочее разрешение размытия/рефракции (~240x320) — на 4K/HiDPI (например 840x1120)
+        # стекло остаётся визуально идентичным, но сохраняет бюджет 60 FPS (< 15 мс).
+        scale_down = max(2.0, self.width / 240.0, self.height / 320.0)
+        self.half_w = max(1, int(round(self.width / scale_down)))
+        self.half_h = max(1, int(round(self.height / scale_down)))
+        self.quarter_w = max(1, self.half_w // 2)
+        self.quarter_h = max(1, self.half_h // 2)
+        ratio = self.half_w / max(1.0, float(self.width))
+        self.blur_center_radius = max(1.0, blur_radius * ratio * 0.5)
+        self.blur_edge_radius = max(1.0, blur_radius * ratio * 0.28)
 
         lut_full = _get_glass_lut(
             self.width,
@@ -262,10 +266,10 @@ class GlassSessionRenderer:
         self._half_lut = _get_half_refract_lut(
             self.half_w,
             self.half_h,
-            radius * 0.5,
-            rim_width * 0.5,
-            refraction_px * 0.5,
-            chroma_px * 0.5,
+            radius * ratio,
+            rim_width * ratio,
+            refraction_px * ratio,
+            chroma_px * ratio,
         )
 
     def render_frame(self, rgb: np.ndarray) -> Image.Image:

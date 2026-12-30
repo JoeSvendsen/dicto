@@ -460,6 +460,27 @@ def test_dashboard_show_wda_refusal_falls_back_to_static_and_reopen_reuses_live_
         assert dash_static._worker is None
         assert dash_static._session_live_glass is False
         dash_static.close()
+
+        # 4. HiDPI 200% (4K): ширина панели масштабируется синхронно со шрифтами (420 -> 840)
+        dash_hidpi = DashboardWindow(
+            root,
+            get_active_engine=lambda: "tinyasr",
+            get_calm_mode=lambda: False,
+            on_select_engine=lambda _e: None,
+            on_toggle_calm=lambda: None,
+            on_open_logs=lambda: None,
+            on_quit=lambda: None,
+            platform=plat_ok,
+            get_live_glass=lambda: False,
+        )
+        with (
+            patch.object(dash_hidpi, "_get_dpi_scale", return_value=2.0),
+            patch("dicto.ui.dashboard.capture_screen_region", return_value=None),
+        ):
+            dash_hidpi.show()
+        assert dash_hidpi._win_w == 840
+        assert dash_hidpi._win_h >= 600
+        dash_hidpi.close()
     finally:
         root.destroy()
 

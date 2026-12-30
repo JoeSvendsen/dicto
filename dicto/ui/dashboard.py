@@ -448,15 +448,25 @@ class DashboardWindow:
             return bool(self._get_live_glass())
         return True
 
-    def _build_session_renderer(self, w: int, h: int) -> GlassSessionRenderer:
+    def _get_dpi_scale(self) -> float:
+        """Возвращает коэффициент HiDPI масштабирования окна (1.0 при 96 DPI, 2.0 при 192 DPI / 4K)."""
+        try:
+            tk_scaling = float(self.master.tk.call("tk", "scaling"))
+            if tk_scaling > 0.0:
+                return max(1.0, min(2.5, tk_scaling / (96.0 / 72.0)))
+        except Exception:
+            pass
+        return 1.0
+
+    def _build_session_renderer(self, w: int, h: int, *, dpi_scale: float = 1.0) -> GlassSessionRenderer:
         return GlassSessionRenderer(
             w,
             h,
-            radius=self.RADIUS,
-            blur_radius=15.0,
-            rim_width=26.0,
-            refraction_px=14.0,
-            chroma_px=2.5,
+            radius=max(1, int(round(self.RADIUS * dpi_scale))),
+            blur_radius=15.0 * dpi_scale,
+            rim_width=26.0 * dpi_scale,
+            refraction_px=14.0 * dpi_scale,
+            chroma_px=2.5 * dpi_scale,
             tint_rgb=(12, 16, 30),
             tint_alpha=0.55,
             outer_bg_rgb=self.KEY_COLOR_RGB,
@@ -614,44 +624,51 @@ class DashboardWindow:
         has_vocab = self._on_add_vocabulary_term is not None
         has_restart = self._on_restart is not None
 
-        # Расчёт высоты панели заранее (чтобы точно захватить фон под финальной позицией)
-        w = self.WIDTH
-        pad = self.PAD_X
-        inner_w = w - pad * 2
-        row_h = 22
-        history_block_h = max(24, len(logs) * row_h) if logs else 24
+        # Масштабируем всю геометрию Canvas синхронно с DPI-масштабом шрифтов Tkinter
+        # (на 96 DPI s=1.0 -> 420px; на 4K 200% DPI s=2.0 -> 840px, шрифты не наезжают друг на друга).
+        s = self._get_dpi_scale()
 
-        y_cursor = 18
+        def px(val: float) -> int:
+            return int(round(val * s))
+
+        # Расчёт высоты панели заранее (чтобы точно захватить фон под финальной позицией)
+        w = px(self.WIDTH)
+        pad = px(self.PAD_X)
+        inner_w = w - pad * 2
+        row_h = px(22)
+        history_block_h = max(px(24), len(logs) * row_h) if logs else px(24)
+
+        y_cursor = px(18)
         y_header = y_cursor
-        y_cursor += 30
+        y_cursor += px(30)
         y_status = y_cursor
-        y_cursor += 24
-        modes_box = (pad, y_cursor, w - pad, y_cursor + 74)
-        y_cursor += 84
+        y_cursor += px(24)
+        modes_box = (pad, y_cursor, w - pad, y_cursor + px(74))
+        y_cursor += px(84)
         y_stats = y_cursor
-        y_cursor += 22
+        y_cursor += px(22)
         y_div1 = y_cursor
-        y_cursor += 10
+        y_cursor += px(10)
         y_hist_hdr = y_cursor
-        y_cursor += 20
+        y_cursor += px(20)
         y_hist_start = y_cursor
-        y_cursor += history_block_h + 10
+        y_cursor += history_block_h + px(10)
         y_div2 = y_cursor
-        y_cursor += 10
+        y_cursor += px(10)
         y_eng_hdr = y_cursor
-        y_cursor += 18
+        y_cursor += px(18)
         y_eng_btns = y_cursor
-        eng_btn_h = 28
-        y_cursor += eng_btn_h + 12
+        eng_btn_h = px(28)
+        y_cursor += eng_btn_h + px(12)
 
         y_vocab_hdr = y_cursor
-        y_vocab_row = y_cursor + 18
+        y_vocab_row = y_cursor + px(18)
         if has_vocab:
-            y_cursor += 58
+            y_cursor += px(58)
 
         y_actions = y_cursor
-        act_btn_h = 28
-        h = y_actions + act_btn_h + 18
+        act_btn_h = px(28)
+        h = y_actions + act_btn_h + px(18)
 
         self._win_w = w
         self._win_h = h
@@ -689,9 +706,10 @@ class DashboardWindow:
             slm_outline = (148, 163, 184, 55)
             can_toggle_slm = False
 
-        half_w = (inner_w - 8) // 2
+        gap_eng = px(8)
+        half_w = (inner_w - gap_eng) // 2
         asr_box = (pad, y_eng_btns, pad + half_w, y_eng_btns + eng_btn_h)
-        slm_box = (pad + half_w + 8, y_eng_btns, w - pad, y_eng_btns + eng_btn_h)
+        slm_box = (pad + half_w + gap_eng, y_eng_btns, w - pad, y_eng_btns + eng_btn_h)
 
         # Нижние кнопки действий
         action_specs: list[tuple[str, Callable[[], None], tuple[int, int, int, int], tuple[int, int, int, int]]] = []
@@ -711,7 +729,7 @@ class DashboardWindow:
         action_specs.append((t("btn_quit", lang), self._on_quit, (48, 20, 28, 140), (248, 113, 113, 85)))
 
         n_act = len(action_specs)
-        gap_act = 6
+        gap_act = px(6)
         act_w = (inner_w - gap_act * (n_act - 1)) // n_act
         action_boxes: list[tuple[int, int, int, int]] = []
         for idx in range(n_act):
@@ -720,23 +738,23 @@ class DashboardWindow:
             action_boxes.append((bx1, y_actions, bx2, y_actions + act_btn_h))
 
         # Карточка кнопки "+ В словарь"
-        vocab_btn_w = 88
-        vocab_btn_box = (w - pad - vocab_btn_w, y_vocab_row, w - pad, y_vocab_row + 26)
+        vocab_btn_w = px(88)
+        vocab_btn_box = (w - pad - vocab_btn_w, y_vocab_row, w - pad, y_vocab_row + px(26))
 
         # Сохраняем все стеклянные подложки для рендерера
         self._card_specs = [
-            (modes_box, 11, (10, 15, 30, 112), (255, 255, 255, 38)),
-            (asr_box, 8, eng_ui["asr_rgba"], eng_ui["asr_outline"]),
-            (slm_box, 8, slm_rgba, slm_outline),
+            (modes_box, px(11), (10, 15, 30, 112), (255, 255, 255, 38)),
+            (asr_box, px(8), eng_ui["asr_rgba"], eng_ui["asr_outline"]),
+            (slm_box, px(8), slm_rgba, slm_outline),
         ]
         if has_vocab:
-            self._card_specs.append((vocab_btn_box, 8, (12, 44, 68, 150), (56, 189, 248, 115)))
+            self._card_specs.append((vocab_btn_box, px(8), (12, 44, 68, 150), (56, 189, 248, 115)))
         for idx, b in enumerate(action_boxes):
-            self._card_specs.append((b, 8, action_specs[idx][2], action_specs[idx][3]))
+            self._card_specs.append((b, px(8), action_specs[idx][2], action_specs[idx][3]))
 
         # Предрендерим все стеклянные подложки в один RGBA-слой и запекаем рендерер на сессию
         self._cards_overlay = build_cards_overlay(w, h, self._card_specs)
-        self._glass_renderer = self._build_session_renderer(w, h)
+        self._glass_renderer = self._build_session_renderer(w, h, dpi_scale=s)
         self._last_shot_sig = None
         self._session_gen += 1
         self._worker_dead_warned = False
@@ -830,29 +848,29 @@ class DashboardWindow:
             if was_moved:
                 self._refresh_backdrop_at_current_pos()
 
-        drag_zone = cv.create_rectangle(0, 0, w - 130, 48, fill="", outline="")
+        drag_zone = cv.create_rectangle(0, 0, w - px(130), px(48), fill="", outline="")
         cv.tag_bind(drag_zone, "<Button-1>", on_drag_start)
         cv.tag_bind(drag_zone, "<B1-Motion>", on_drag_motion)
         cv.tag_bind(drag_zone, "<ButtonRelease-1>", on_drag_end)
 
         # -- Шапка: Dicto + ✦ AI v2.0 --
-        t_brand = cv.create_text(pad, y_header + 12, text=APP_NAME, anchor="w", fill=self.TEXT, font=("Segoe UI", 14, "bold"))
+        t_brand = cv.create_text(pad, y_header + px(12), text=APP_NAME, anchor="w", fill=self.TEXT, font=("Segoe UI", 14, "bold"))
         cv.tag_bind(t_brand, "<Button-1>", on_drag_start)
         cv.tag_bind(t_brand, "<B1-Motion>", on_drag_motion)
         cv.tag_bind(t_brand, "<ButtonRelease-1>", on_drag_end)
 
-        cv.create_text(pad + 62, y_header + 13, text="✦ AI v2.0", anchor="w", fill=self.ACCENT, font=("Segoe UI", 8, "bold"))
+        cv.create_text(pad + px(62), y_header + px(13), text="✦ AI v2.0", anchor="w", fill=self.ACCENT, font=("Segoe UI", 8, "bold"))
 
         # -- Переключатель языка EN | RU | ES в шапке --
         if self._on_select_ui_language is not None:
-            lang_x = w - pad - 92
+            lang_x = w - pad - px(92)
             for idx, code in enumerate(SUPPORTED_UI_LANGUAGES):
                 is_curr = code == lang
-                lx = lang_x + idx * 24
+                lx = lang_x + idx * px(24)
                 tag_lang = f"lang_{code}"
                 cv.create_text(
                     lx,
-                    y_header + 12,
+                    y_header + px(12),
                     text=code.upper(),
                     anchor="center",
                     fill=self.ACCENT if is_curr else self.TEXT3,
@@ -872,14 +890,14 @@ class DashboardWindow:
                 cv.tag_bind(tag_lang, "<Leave>", lambda _e: cv.configure(cursor=""))
 
         # -- Кнопка закрытия ✕ --
-        close_id = cv.create_text(w - pad - 4, y_header + 12, text="\u2715", anchor="e", fill=self.TEXT3, font=("Segoe UI", 11))
+        close_id = cv.create_text(w - pad - px(4), y_header + px(12), text="\u2715", anchor="e", fill=self.TEXT3, font=("Segoe UI", 11))
         cv.tag_bind(close_id, "<Button-1>", lambda _e: self.close())
         cv.tag_bind(close_id, "<Enter>", lambda _e: (cv.itemconfigure(close_id, fill=self.ACCENT), cv.configure(cursor="hand2")))
         cv.tag_bind(close_id, "<Leave>", lambda _e: (cv.itemconfigure(close_id, fill=self.TEXT3), cv.configure(cursor="")))
 
         # -- Статус движка --
-        cv.create_oval(pad, y_status + 5, pad + 8, y_status + 13, fill=eng_ui["dot_color"], outline=eng_ui["dot_color"])
-        cv.create_text(pad + 15, y_status + 9, text=eng_ui["status_text"], anchor="w", fill=self.TEXT2, font=("Segoe UI", 9, "bold"))
+        cv.create_oval(pad, y_status + px(5), pad + px(8), y_status + px(13), fill=eng_ui["dot_color"], outline=eng_ui["dot_color"])
+        cv.create_text(pad + px(15), y_status + px(9), text=eng_ui["status_text"], anchor="w", fill=self.TEXT2, font=("Segoe UI", 9, "bold"))
 
         # -- Режимы и хоткеи --
         mode_rows = [
@@ -888,27 +906,27 @@ class DashboardWindow:
             ("Ctrl+Alt+T", t("mode_ai_lookup", lang), t("mode_ai_lookup_desc", lang), self.ACCENT),
         ]
         for idx, (hk, name, desc, color) in enumerate(mode_rows):
-            ry = modes_box[1] + 15 + idx * 22
-            cv.create_text(pad + 12, ry, text=hk, anchor="w", fill=color, font=("Consolas", 8, "bold"))
-            cv.create_text(pad + 98, ry, text=name, anchor="w", fill=self.TEXT, font=("Segoe UI", 8, "bold"))
-            cv.create_text(pad + 170, ry, text=f"• {desc}", anchor="w", fill=self.TEXT3, font=("Segoe UI", 8))
+            ry = modes_box[1] + px(15) + idx * px(22)
+            cv.create_text(pad + px(12), ry, text=hk, anchor="w", fill=color, font=("Consolas", 8, "bold"))
+            cv.create_text(pad + px(98), ry, text=name, anchor="w", fill=self.TEXT, font=("Segoe UI", 8, "bold"))
+            cv.create_text(pad + px(170), ry, text=f"• {desc}", anchor="w", fill=self.TEXT3, font=("Segoe UI", 8))
 
         # -- Статистика за сегодня --
         dict_count, edit_count, total_sec = self._get_stats() if self._get_stats is not None else (0, 0, 0.0)
         minutes = total_sec / 60.0
         sx = pad
-        cv.create_text(sx, y_stats + 8, text=t("today_label", lang), anchor="w", fill=self.TEXT3, font=("Segoe UI", 7, "bold"))
+        cv.create_text(sx, y_stats + px(8), text=t("today_label", lang), anchor="w", fill=self.TEXT3, font=("Segoe UI", 7, "bold"))
         cv.create_text(
-            sx + 56,
-            y_stats + 8,
+            sx + px(56),
+            y_stats + px(8),
             text=f"● {dict_count} {t('today_dictations', lang)}",
             anchor="w",
             fill=self.GREEN,
             font=("Segoe UI", 8, "bold"),
         )
         cv.create_text(
-            sx + 146,
-            y_stats + 8,
+            sx + px(146),
+            y_stats + px(8),
             text=f"● {edit_count} {t('today_ai_actions', lang)}",
             anchor="w",
             fill=self.PURPLE,
@@ -916,7 +934,7 @@ class DashboardWindow:
         )
         cv.create_text(
             w - pad,
-            y_stats + 8,
+            y_stats + px(8),
             text=f"● {minutes:.1f} {t('today_saved', lang)}",
             anchor="e",
             fill=self.AMBER,
@@ -924,43 +942,43 @@ class DashboardWindow:
         )
 
         # -- Разделитель 1 --
-        cv.create_line(pad, y_div1 + 4, w - pad, y_div1 + 4, fill="#2a344c")
+        cv.create_line(pad, y_div1 + px(4), w - pad, y_div1 + px(4), fill="#2a344c")
 
         # -- История --
-        cv.create_text(pad, y_hist_hdr + 8, text=t("history_title", lang), anchor="w", fill=self.TEXT3, font=("Segoe UI", 8, "bold"))
-        cv.create_text(w - pad, y_hist_hdr + 8, text=t("history_hint", lang), anchor="e", fill=self.TEXT3, font=("Segoe UI", 7))
+        cv.create_text(pad, y_hist_hdr + px(8), text=t("history_title", lang), anchor="w", fill=self.TEXT3, font=("Segoe UI", 8, "bold"))
+        cv.create_text(w - pad, y_hist_hdr + px(8), text=t("history_hint", lang), anchor="e", fill=self.TEXT3, font=("Segoe UI", 7))
 
         if logs:
             today_str = datetime.now().strftime("%Y-%m-%d")
             for idx, entry in enumerate(reversed(logs)):
                 ry = y_hist_start + idx * row_h
                 row_tag = f"hist_row_{idx}"
-                hit_rect = cv.create_rectangle(pad - 4, ry, w - pad + 4, ry + row_h - 1, fill="", outline="", tags=(row_tag,))
+                hit_rect = cv.create_rectangle(pad - px(4), ry, w - pad + px(4), ry + row_h - 1, fill="", outline="", tags=(row_tag,))
 
                 is_today = entry.get("date") == today_str
                 time_s = str(entry.get("time", ""))
                 date_s = str(entry.get("date", ""))
                 time_disp = time_s[:5] if is_today else f"{date_s[5:]} {time_s[:5]}"
-                cv.create_text(pad, ry + 10, text=time_disp, anchor="w", fill=self.TEXT3, font=("Consolas", 8), tags=(row_tag,))
+                cv.create_text(pad, ry + px(10), text=time_disp, anchor="w", fill=self.TEXT3, font=("Consolas", 8), tags=(row_tag,))
 
                 etype = entry.get("type")
-                text_x = pad + (66 if is_today else 96)
+                text_x = pad + px(66 if is_today else 96)
                 if etype == "lookup":
-                    cv.create_text(text_x - 24, ry + 10, text="✦", anchor="w", fill=self.ACCENT, font=("Segoe UI", 8, "bold"), tags=(row_tag,))
+                    cv.create_text(text_x - px(24), ry + px(10), text="✦", anchor="w", fill=self.ACCENT, font=("Segoe UI", 8, "bold"), tags=(row_tag,))
                     preview = f"{entry.get('prompt', '')} → {entry.get('text', '')}" if entry.get("prompt") else str(entry.get("text", ""))
                 elif etype == "edit":
-                    cv.create_text(text_x - 24, ry + 10, text="✦", anchor="w", fill=self.PURPLE, font=("Segoe UI", 8, "bold"), tags=(row_tag,))
+                    cv.create_text(text_x - px(24), ry + px(10), text="✦", anchor="w", fill=self.PURPLE, font=("Segoe UI", 8, "bold"), tags=(row_tag,))
                     preview = f"«{entry.get('prompt', '')}» → {entry.get('text', '')}" if entry.get("prompt") else str(entry.get("text", ""))
                 else:
                     dur_val = float(entry.get("duration", 0) or 0)
                     if dur_val > 0:
-                        cv.create_text(text_x - 6, ry + 10, text=f"{dur_val:.0f}s", anchor="e", fill="#fb923c", font=("Consolas", 8), tags=(row_tag,))
+                        cv.create_text(text_x - px(6), ry + px(10), text=f"{dur_val:.0f}s", anchor="e", fill="#fb923c", font=("Consolas", 8), tags=(row_tag,))
                     preview = str(entry.get("text", ""))
 
                 max_chars = 40 if is_today else 33
                 if len(preview) > max_chars:
                     preview = preview[:max_chars] + "\u2026"
-                txt_id = cv.create_text(text_x, ry + 10, text=preview, anchor="w", fill=self.TEXT2, font=("Segoe UI", 8), tags=(row_tag,))
+                txt_id = cv.create_text(text_x, ry + px(10), text=preview, anchor="w", fill=self.TEXT2, font=("Segoe UI", 8), tags=(row_tag,))
 
                 full_text = str(entry.get("text", ""))
 
@@ -987,13 +1005,13 @@ class DashboardWindow:
                 cv.tag_bind(row_tag, "<Enter>", lambda _e, tid=txt_id: (cv.itemconfigure(tid, fill=self.TEXT), cv.configure(cursor="hand2")))
                 cv.tag_bind(row_tag, "<Leave>", lambda _e, tid=txt_id: (cv.itemconfigure(tid, fill=self.TEXT2), cv.configure(cursor="")))
         else:
-            cv.create_text(pad, y_hist_start + 10, text=t("history_empty", lang), anchor="w", fill=self.TEXT3, font=("Segoe UI", 8))
+            cv.create_text(pad, y_hist_start + px(10), text=t("history_empty", lang), anchor="w", fill=self.TEXT3, font=("Segoe UI", 8))
 
         # -- Разделитель 2 --
-        cv.create_line(pad, y_div2 + 4, w - pad, y_div2 + 4, fill="#2a344c")
+        cv.create_line(pad, y_div2 + px(4), w - pad, y_div2 + px(4), fill="#2a344c")
 
         # -- Движки (STT & SLM) --
-        cv.create_text(pad, y_eng_hdr + 6, text=t("engines_title", lang), anchor="w", fill=self.TEXT3, font=("Segoe UI", 8, "bold"))
+        cv.create_text(pad, y_eng_hdr + px(6), text=t("engines_title", lang), anchor="w", fill=self.TEXT3, font=("Segoe UI", 8, "bold"))
 
         def _bind_canvas_button(
             box: tuple[int, int, int, int],
@@ -1020,7 +1038,7 @@ class DashboardWindow:
             vocab_cnt = int(self._get_vocabulary_count()) if self._get_vocabulary_count is not None else 0
             vocab_title_id = cv.create_text(
                 pad,
-                y_vocab_hdr + 6,
+                y_vocab_hdr + px(6),
                 text=t("vocab_title", lang, count=vocab_cnt),
                 anchor="w",
                 fill=self.TEXT3,
@@ -1028,14 +1046,14 @@ class DashboardWindow:
             )
             vocab_status_id = cv.create_text(
                 w - pad,
-                y_vocab_hdr + 6,
+                y_vocab_hdr + px(6),
                 text=t("vocab_hint", lang),
                 anchor="e",
                 fill=self.TEXT3,
                 font=("Segoe UI", 7),
             )
 
-            entry_w = inner_w - vocab_btn_w - 8
+            entry_w = inner_w - vocab_btn_w - px(8)
             vocab_entry = tk.Entry(
                 win,
                 font=("Segoe UI", 9),
@@ -1047,7 +1065,7 @@ class DashboardWindow:
                 highlightbackground=self.ENTRY_BORDER,
                 highlightcolor=self.ACCENT,
             )
-            cv.create_window(pad, y_vocab_row, anchor="nw", width=entry_w, height=26, window=vocab_entry)
+            cv.create_window(pad, y_vocab_row, anchor="nw", width=entry_w, height=px(26), window=vocab_entry)
 
             def _submit_vocab(_e=None) -> None:
                 raw = vocab_entry.get().strip()
