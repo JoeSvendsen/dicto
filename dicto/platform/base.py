@@ -59,6 +59,43 @@ class ClipboardSnapshot:
     is_non_text: bool = False
 
 
+class CaptureStatus(str, Enum):
+    """Исход захвата области экрана."""
+
+    FRAME = "frame"
+    UNCHANGED = "unchanged"
+    ERROR = "error"
+
+
+@dataclass(frozen=True)
+class CaptureResult:
+    """Результат одной попытки захвата экрана без подмены ошибок заглушкой."""
+
+    status: CaptureStatus
+    frame: Optional[Any] = None  # C-contiguous np.ndarray (H, W, 3) uint8 RGB при status == FRAME
+    reason: Optional[str] = None
+    fatal: bool = False
+
+
+class ScreenCapturer(Protocol):
+    """Платформенный захватчик области экрана с переиспользованием ресурсов."""
+
+    @property
+    def active_backend(self) -> str: ...
+
+    def grab(
+        self,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        *,
+        force: bool = False,
+    ) -> CaptureResult: ...
+
+    def close(self) -> None: ...
+
+
 class SingleInstanceGuard(Protocol):
     """Контекстный менеджер владения блокировкой единственного экземпляра."""
 
@@ -165,6 +202,10 @@ class PlatformAdapter(ABC):
     @abstractmethod
     def set_process_dpi_aware(self) -> None: ...
 
+    def create_screen_capturer(self) -> Optional[ScreenCapturer]:
+        """Создаёт платформенный захватчик экрана для живого стекла (по умолчанию None)."""
+        return None
+
     @abstractmethod
     def apply_window_chrome(
         self,
@@ -177,7 +218,7 @@ class PlatformAdapter(ABC):
         liquid_glass: bool = False,
         border_color: Optional[int] = None,
         exclude_from_capture: bool = False,
-    ) -> None: ...
+    ) -> Optional[bool]: ...
 
     # 8. Среда выполнения и нативные библиотеки
     @abstractmethod

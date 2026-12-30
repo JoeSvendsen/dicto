@@ -18,12 +18,13 @@ from typing import Any, Callable, Optional, Sequence
 import keyboard
 import pyperclip
 
-from dicto.platform import win32_context_menu
+from dicto.platform import win32_capture, win32_context_menu
 from dicto.platform.base import (
     ClipboardSnapshot,
     CursorContext,
     PlatformAdapter,
     Rect,
+    ScreenCapturer,
     SoundCue,
 )
 
@@ -481,6 +482,9 @@ class Win32Platform(PlatformAdapter):
         except Exception as exc:
             logger.debug("SetProcessDPIAware skipped: %s", exc)
 
+    def create_screen_capturer(self) -> Optional[ScreenCapturer]:
+        return win32_capture.create_win32_screen_capturer()
+
     def apply_window_chrome(
         self,
         hwnd: int,
@@ -492,14 +496,26 @@ class Win32Platform(PlatformAdapter):
         liquid_glass: bool = False,
         border_color: Optional[int] = None,
         exclude_from_capture: bool = False,
-    ) -> None:
+    ) -> Optional[bool]:
         if not hwnd or hwnd <= 0:
-            return
+            return False if exclude_from_capture else None
+        exclude_ok: Optional[bool] = True if exclude_from_capture else None
         try:
             root_hwnd = self._user32.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT
-            if exclude_from_capture and hasattr(self._user32, "SetWindowDisplayAffinity"):
-                # WDA_EXCLUDEFROMCAPTURE (0x11): окно видно пользователю, но прозрачно для захвата экрана
-                self._user32.SetWindowDisplayAffinity(root_hwnd, 0x00000011)
+            if exclude_from_capture:
+                if hasattr(self._user32, "SetWindowDisplayAffinity"):
+                    # WDA_EXCLUDEFROMCAPTURE (0x11): окно видно пользователю, но прозрачно для захвата экрана
+                    ok = bool(self._user32.SetWindowDisplayAffinity(root_hwnd, 0x00000011))
+                    if not ok:
+                        err = ctypes.get_last_error()
+                        logger.warning(
+                            "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) вернул False (err=%s)",
+                            err,
+                        )
+                        exclude_ok = False
+                else:
+                    logger.warning("SetWindowDisplayAffinity недоступен в user32")
+                    exclude_ok = False
             if liquid_glass or dark_titlebar or border_color is not None:
                 dwmapi = getattr(ctypes.windll, "dwmapi", None)
                 if dwmapi is not None:
@@ -532,6 +548,9 @@ class Win32Platform(PlatformAdapter):
                 self._user32.SetWindowPos(root_hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
         except Exception as exc:
             logger.debug("apply_window_chrome failed: %s", exc)
+            if exclude_from_capture:
+                return False
+        return exclude_ok
 
     # 8. Среда выполнения и нативные библиотеки
     def shared_lib_filename(self, stem: str) -> str:

@@ -24,6 +24,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+fast-capture = [
+    "dxcam; sys_platform == 'win32'",
+]
 whisper = [
     "faster-whisper>=1.1.0",
 ]

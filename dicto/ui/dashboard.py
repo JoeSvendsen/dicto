@@ -3,20 +3,213 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
+import threading
 import time
 import tkinter as tk
 from typing import Any, Callable, Optional
 
-from PIL import ImageTk
+from PIL import Image, ImageTk
 
 from dicto.constants import APP_NAME
 from dicto.i18n import SUPPORTED_UI_LANGUAGES, t
-from dicto.platform import PlatformAdapter, Rect
+from dicto.platform import CaptureStatus, PlatformAdapter, Rect, ScreenCapturer
 from dicto.ui.liquid_glass import (
+    GlassSessionRenderer,
     build_cards_overlay,
     capture_screen_region,
     render_liquid_glass_panel,
 )
+
+logger = logging.getLogger("dicto.ui.dashboard")
+
+ACTIVE_INTERVAL_SEC = 1.0 / 60.0
+BITBLT_IDLE_MAX_INTERVAL_SEC = 0.25
+UI_POLL_INTERVAL_MS = 16
+FIRST_FRAME_TIMEOUT_SEC = 0.10
+WORKER_JOIN_TIMEOUT_SEC = 0.05
+
+
+class _LiveGlassWorker(threading.Thread):
+    """Фоновый поток захвата экрана и рендера Liquid Glass (без обращений к Tk API)."""
+
+    def __init__(
+        self,
+        *,
+        capturer_factory: Callable[[], Optional[ScreenCapturer]],
+        active_interval_s: float = ACTIVE_INTERVAL_SEC,
+        max_idle_interval_s: float = BITBLT_IDLE_MAX_INTERVAL_SEC,
+    ) -> None:
+        super().__init__(name="dicto-live-glass", daemon=True)
+        self._capturer_factory = capturer_factory
+        self._active_interval_s = max(0.004, float(active_interval_s))
+        self._max_idle_interval_s = max(self._active_interval_s, float(max_idle_interval_s))
+
+        self._lock = threading.Lock()
+        self._wake_event = threading.Event()
+        self._stop_event = threading.Event()
+
+        self._target: Optional[tuple[int, int, int, int]] = None
+        self._session_gen: int = 0
+        self._renderer: Optional[Any] = None
+        self._rect_seq: int = 0
+        self._force_pending_seq: Optional[int] = None
+        self._mailbox: Optional[tuple[int, Image.Image]] = None
+        self._session_ready: threading.Event = threading.Event()
+        self._backoff_s: float = self._active_interval_s
+        self.unavailable: bool = False
+
+    @property
+    def current_backoff_s(self) -> float:
+        with self._lock:
+            return self._backoff_s
+
+    def configure_session(
+        self,
+        session_gen: int,
+        renderer: Any,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        *,
+        force: bool = True,
+    ) -> threading.Event:
+        """Атомарно переключает воркер на новую сессию окна (сброс mailbox, новый ready Event)."""
+        ready = threading.Event()
+        with self._lock:
+            self._session_gen = int(session_gen)
+            self._renderer = renderer
+            self._target = (int(x), int(y), int(w), int(h))
+            self._mailbox = None
+            self._rect_seq += 1
+            self._force_pending_seq = self._rect_seq if force else None
+            self._backoff_s = self._active_interval_s
+            self._session_ready = ready
+            if self.unavailable or self._stop_event.is_set():
+                ready.set()
+        self._wake_event.set()
+        return ready
+
+    def update_rect(self, x: int, y: int, w: int, h: int, *, force: bool = True) -> None:
+        """Обновляет координаты области захвата (например, при перетаскивании) и будит воркер."""
+        with self._lock:
+            self._target = (int(x), int(y), int(w), int(h))
+            self._rect_seq += 1
+            if force:
+                self._force_pending_seq = self._rect_seq
+            self._backoff_s = self._active_interval_s
+        self._wake_event.set()
+
+    def pop_frame(self) -> Optional[tuple[int, Image.Image]]:
+        """Забирает последний готовый кадр (session_gen, Image) из одноместного mailbox."""
+        with self._lock:
+            item = self._mailbox
+            self._mailbox = None
+            return item
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            self._session_ready.set()
+        self._wake_event.set()
+
+    def run(self) -> None:
+        capturer: Optional[ScreenCapturer] = None
+        try:
+            try:
+                capturer = self._capturer_factory()
+            except Exception as exc:
+                logger.warning("Не удалось создать захватчик экрана: %s", exc)
+                capturer = None
+
+            if capturer is None:
+                with self._lock:
+                    self.unavailable = True
+                    self._session_ready.set()
+                return
+
+            while not self._stop_event.is_set():
+                tick_start = time.monotonic()
+                with self._lock:
+                    # Очищаем wake_event до чтения состояния, чтобы не потерять параллельное пробуждение
+                    self._wake_event.clear()
+                    target = self._target
+                    renderer = self._renderer
+                    session_gen = self._session_gen
+                    seq = self._rect_seq
+                    force = self._force_pending_seq == seq
+                    if force:
+                        self._force_pending_seq = None
+                    ready_evt = self._session_ready
+                    interval_s = self._backoff_s
+
+                if target is None or renderer is None:
+                    self._wake_event.wait(timeout=self._max_idle_interval_s)
+                    continue
+
+                x, y, w, h = target
+                try:
+                    res = capturer.grab(x, y, w, h, force=force)
+                except Exception as exc:
+                    logger.debug("Ошибка захвата кадра в _LiveGlassWorker: %s", exc)
+                    res = None
+
+                if self._stop_event.is_set():
+                    break
+
+                backend = getattr(capturer, "active_backend", "bitblt")
+                if res is not None and res.status == CaptureStatus.FRAME and res.frame is not None:
+                    try:
+                        img = renderer.render_frame(res.frame)
+                    except Exception as exc:
+                        logger.debug("Ошибка рендера кадра в _LiveGlassWorker: %s", exc)
+                        img = None
+                    if img is not None:
+                        with self._lock:
+                            if session_gen == self._session_gen:
+                                self._mailbox = (session_gen, img)
+                            self._backoff_s = self._active_interval_s
+                        ready_evt.set()
+                        next_interval_s = self._active_interval_s
+                    else:
+                        next_interval_s = interval_s
+                elif res is not None and res.status == CaptureStatus.UNCHANGED:
+                    # 0 пересчётов и 0 обновлений mailbox
+                    if backend == "bitblt":
+                        next_interval_s = min(interval_s * 2.0, self._max_idle_interval_s)
+                    else:
+                        next_interval_s = self._active_interval_s
+                    with self._lock:
+                        if self._rect_seq == seq:
+                            self._backoff_s = next_interval_s
+                else:
+                    # ERROR: 0 пересчётов, не подменяем градиентом
+                    next_interval_s = min(interval_s * 2.0, self._max_idle_interval_s)
+                    with self._lock:
+                        if self._rect_seq == seq:
+                            self._backoff_s = next_interval_s
+
+                with self._lock:
+                    has_newer_rect = self._rect_seq != seq
+                    # При новом rect сохраняем минимальный pacing (~60 Гц) для коалесцирования drag,
+                    # но не ждём длинный idle backoff.
+                    wait_target = self._active_interval_s if has_newer_rect else self._backoff_s
+
+                if not self._stop_event.is_set():
+                    elapsed = time.monotonic() - tick_start
+                    sleep_s = max(0.0, wait_target - elapsed)
+                    if sleep_s > 0.0:
+                        if has_newer_rect:
+                            self._stop_event.wait(timeout=sleep_s)
+                        else:
+                            self._wake_event.wait(timeout=sleep_s)
+        finally:
+            if capturer is not None:
+                try:
+                    capturer.close()
+                except Exception as exc:
+                    logger.debug("Ошибка закрытия захватчика экрана: %s", exc)
 
 
 def compute_dashboard_geometry(
@@ -164,9 +357,14 @@ class DashboardWindow:
         self._canvas: Optional[tk.Canvas] = None
         self._card_specs: list[tuple[tuple[int, int, int, int], int, tuple[int, int, int, int], tuple[int, int, int, int]]] = []
         self._cards_overlay: Optional[tuple[Any, Any]] = None
+        self._glass_renderer: Optional[GlassSessionRenderer] = None
         self._last_shot_sig: Optional[bytes] = None
         self._win_w: int = self.WIDTH
         self._win_h: int = 560
+        self._session_gen: int = 0
+        self._session_live_glass: bool = False
+        self._worker: Optional[_LiveGlassWorker] = None
+        self._worker_dead_warned: bool = False
 
     @property
     def is_visible(self) -> bool:
@@ -192,8 +390,19 @@ class DashboardWindow:
                 return
             self.show()
 
-    def close(self) -> None:
+    def _stop_worker(self) -> None:
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            worker.stop()
+            try:
+                worker.join(timeout=WORKER_JOIN_TIMEOUT_SEC)
+            except Exception:
+                pass
+
+    def close(self, *, keep_worker: bool = False) -> None:
         self._allow_blur_close = False
+        self._session_gen += 1
         for attr in ("_anim_after_id", "_live_after_id"):
             aid = getattr(self, attr, None)
             if aid is not None:
@@ -202,6 +411,9 @@ class DashboardWindow:
                 except Exception:
                     pass
                 setattr(self, attr, None)
+        if not keep_worker:
+            self._stop_worker()
+            self._session_live_glass = False
         if self.window is not None:
             self._closed_at = time.monotonic()
             try:
@@ -227,7 +439,7 @@ class DashboardWindow:
             pass
 
     def _reopen(self) -> None:
-        self.close()
+        self.close(keep_worker=self._session_live_glass)
         self._closed_at = 0.0
         self.show()
 
@@ -236,27 +448,8 @@ class DashboardWindow:
             return bool(self._get_live_glass())
         return True
 
-    def _render_backdrop_for_rect(
-        self,
-        x: int,
-        y: int,
-        w: int,
-        h: int,
-        *,
-        skip_if_unchanged: bool = False,
-    ) -> Optional[ImageTk.PhotoImage]:
-        shot = capture_screen_region(x, y, w, h)
-        if skip_if_unchanged and shot is not None:
-            # Быстрая сигнатура кадра (уменьшенная 32x32) — 0% перерисовки, если фон не двигался
-            sig = shot.resize((32, 32)).tobytes()
-            if sig == self._last_shot_sig:
-                return None
-            self._last_shot_sig = sig
-        elif shot is not None:
-            self._last_shot_sig = shot.resize((32, 32)).tobytes()
-
-        img = render_liquid_glass_panel(
-            shot,
+    def _build_session_renderer(self, w: int, h: int) -> GlassSessionRenderer:
+        return GlassSessionRenderer(
             w,
             h,
             radius=self.RADIUS,
@@ -269,26 +462,74 @@ class DashboardWindow:
             outer_bg_rgb=self.KEY_COLOR_RGB,
             cards_overlay=self._cards_overlay,
         )
+
+    def _render_backdrop_for_rect(
+        self,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        *,
+        skip_if_unchanged: bool = False,
+    ) -> Optional[ImageTk.PhotoImage]:
+        shot = capture_screen_region(x, y, w, h)
+        if skip_if_unchanged and shot is not None:
+            sig = shot.resize((32, 32)).tobytes()
+            if sig == self._last_shot_sig:
+                return None
+            self._last_shot_sig = sig
+        elif shot is not None:
+            self._last_shot_sig = shot.resize((32, 32)).tobytes()
+
+        if self._glass_renderer is not None and (self._glass_renderer.width, self._glass_renderer.height) == (w, h):
+            img = self._glass_renderer.render_image(shot)
+        else:
+            img = render_liquid_glass_panel(
+                shot,
+                w,
+                h,
+                radius=self.RADIUS,
+                blur_radius=15.0,
+                rim_width=26.0,
+                refraction_px=14.0,
+                chroma_px=2.5,
+                tint_rgb=(12, 16, 30),
+                tint_alpha=0.55,
+                outer_bg_rgb=self.KEY_COLOR_RGB,
+                cards_overlay=self._cards_overlay,
+            )
         return ImageTk.PhotoImage(img)
 
+    def _apply_pending_worker_frame(self, win: tk.Toplevel) -> bool:
+        worker = self._worker
+        if worker is None or self.window is not win or self._bg_photo is None:
+            return False
+        item = worker.pop_frame()
+        if item is None:
+            return False
+        gen, img = item
+        if gen != self._session_gen or img.size != (self._win_w, self._win_h):
+            return False
+        self._bg_photo.paste(img)
+        return True
+
     def _live_glass_tick(self, win: tk.Toplevel) -> None:
-        if self.window is not win:
+        if self.window is not win or not self._session_live_glass:
             self._live_after_id = None
             return
         try:
             if not win.winfo_exists():
                 self._live_after_id = None
                 return
-            cv = self._canvas
-            if cv is not None and self._bg_item_id is not None:
-                nx, ny = win.winfo_x(), win.winfo_y()
-                photo = self._render_backdrop_for_rect(
-                    nx, ny, self._win_w, self._win_h, skip_if_unchanged=True
-                )
-                if photo is not None:
-                    self._bg_photo = photo
-                    cv.itemconfigure(self._bg_item_id, image=photo)
-            self._live_after_id = self.master.after(90, self._live_glass_tick, win)
+            worker = self._worker
+            if worker is None or not worker.is_alive():
+                if self._session_live_glass and not self._worker_dead_warned:
+                    self._worker_dead_warned = True
+                    logger.warning("Фоновый поток живого стекла остановлен — завершаю цикл обновления UI")
+                self._live_after_id = None
+                return
+            self._apply_pending_worker_frame(win)
+            self._live_after_id = self.master.after(UI_POLL_INTERVAL_MS, self._live_glass_tick, win)
         except Exception:
             self._live_after_id = None
 
@@ -301,11 +542,8 @@ class DashboardWindow:
             if not win.winfo_exists():
                 return
             nx, ny = win.winfo_x(), win.winfo_y()
-            if self._is_live_glass_enabled():
-                photo = self._render_backdrop_for_rect(nx, ny, self._win_w, self._win_h, skip_if_unchanged=False)
-                if photo is not None:
-                    self._bg_photo = photo
-                    cv.itemconfigure(self._bg_item_id, image=photo)
+            if self._session_live_glass and self._worker is not None and self._worker.is_alive():
+                self._worker.update_rect(nx, ny, self._win_w, self._win_h, force=True)
                 return
             prev_blur = self._allow_blur_close
             self._allow_blur_close = False
@@ -363,6 +601,9 @@ class DashboardWindow:
             )
         else:
             self._anim_after_id = None
+            if self._session_live_glass and self._worker is not None and self._worker.is_alive():
+                self._apply_pending_worker_frame(win)
+                self._live_after_id = self.master.after(UI_POLL_INTERVAL_MS, self._live_glass_tick, win)
 
     def show(self) -> None:
         if self.is_visible:
@@ -493,12 +734,55 @@ class DashboardWindow:
         for idx, b in enumerate(action_boxes):
             self._card_specs.append((b, 8, action_specs[idx][2], action_specs[idx][3]))
 
-        # Предрендерим все стеклянные подложки в один RGBA-слой для быстрого живого блендинга
+        # Предрендерим все стеклянные подложки в один RGBA-слой и запекаем рендерер на сессию
         self._cards_overlay = build_cards_overlay(w, h, self._card_specs)
+        self._glass_renderer = self._build_session_renderer(w, h)
         self._last_shot_sig = None
+        self._session_gen += 1
+        self._worker_dead_warned = False
 
-        # Рендерим оптический Liquid Glass фон ДО показа окна (чтобы не захватить само окно)
-        photo = self._render_backdrop_for_rect(x, y_end, w, h, skip_if_unchanged=False)
+        want_live = self._is_live_glass_enabled() and self._platform is not None
+        self._session_live_glass = False
+        has_real_frame = False
+        photo: Optional[ImageTk.PhotoImage] = None
+
+        if want_live and self._platform is not None:
+            worker = self._worker
+            if worker is None or not worker.is_alive() or worker.unavailable:
+                self._stop_worker()
+                worker = _LiveGlassWorker(capturer_factory=self._platform.create_screen_capturer)
+                self._worker = worker
+                worker.start()
+
+            ready_evt = worker.configure_session(
+                self._session_gen,
+                self._glass_renderer,
+                x,
+                y_end,
+                w,
+                h,
+                force=True,
+            )
+            ready_evt.wait(timeout=FIRST_FRAME_TIMEOUT_SEC)
+
+            if worker.unavailable or not worker.is_alive():
+                self._stop_worker()
+                photo = self._render_backdrop_for_rect(x, y_end, w, h, skip_if_unchanged=False)
+                has_real_frame = True
+            else:
+                self._session_live_glass = True
+                first_item = worker.pop_frame()
+                if first_item is not None and first_item[0] == self._session_gen and first_item[1].size == (w, h):
+                    photo = ImageTk.PhotoImage(first_item[1])
+                    has_real_frame = True
+                else:
+                    # Холодный старт системного захвата: мягкая подложка до готовности 1-го кадра
+                    photo = ImageTk.PhotoImage(self._glass_renderer.render_image(None))
+        else:
+            self._stop_worker()
+            photo = self._render_backdrop_for_rect(x, y_end, w, h, skip_if_unchanged=False)
+            has_real_frame = True
+
         self._bg_photo = photo
 
         win = tk.Toplevel(self.master)
@@ -533,7 +817,11 @@ class DashboardWindow:
             if not drag_state["active"]:
                 return
             drag_state["moved"] = True
-            win.geometry(f"+{event.x_root - drag_state['x']}+{event.y_root - drag_state['y']}")
+            nx = event.x_root - drag_state["x"]
+            ny = event.y_root - drag_state["y"]
+            win.geometry(f"+{nx}+{ny}")
+            if self._session_live_glass and self._worker is not None and self._worker.is_alive():
+                self._worker.update_rect(nx, ny, self._win_w, self._win_h, force=True)
 
         def on_drag_end(_event) -> None:
             was_moved = drag_state["moved"]
@@ -794,18 +1082,28 @@ class DashboardWindow:
         # -- Позиционирование и плавная анимация --
         win.geometry(f"{w}x{h}+{x}+{y_start}")
         win.update_idletasks()
-        if self._platform is not None and self._is_live_glass_enabled():
+        if self._platform is not None and self._session_live_glass:
             try:
-                self._platform.apply_window_chrome(
+                chrome_res = self._platform.apply_window_chrome(
                     win.winfo_id(),
                     topmost=True,
                     exclude_from_capture=True,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("apply_window_chrome завершился ошибкой: %s", exc)
+                chrome_res = False
+            if chrome_res is False:
+                logger.warning(
+                    "Система отказалась скрывать панель от захвата экрана — откат на статичный снимок на эту сессию"
+                )
+                self._session_live_glass = False
+                self._stop_worker()
+                if not has_real_frame:
+                    static_photo = self._render_backdrop_for_rect(x, y_end, w, h, skip_if_unchanged=False)
+                    if static_photo is not None:
+                        self._bg_photo = static_photo
+                        cv.itemconfigure(self._bg_item_id, image=static_photo)
         self._animate_in(win, x, w, h, y_end, y_start, 0)
-        if self._is_live_glass_enabled():
-            self._live_after_id = self.master.after(200, self._live_glass_tick, win)
 
         # -- Автозакрытие по клику вне панели и по Escape --
         self._allow_blur_close = False

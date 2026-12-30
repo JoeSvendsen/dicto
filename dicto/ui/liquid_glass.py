@@ -147,6 +147,181 @@ def build_cards_overlay(
     return rgb, alpha
 
 
+@lru_cache(maxsize=8)
+def _get_half_refract_lut(
+    half_w: int,
+    half_h: int,
+    radius_half: float,
+    rim_width_half: float,
+    refraction_half: float,
+    chroma_half: float,
+) -> dict[str, Any]:
+    """Предрасчитывает 1D-индексы и веса рефракции/хроматики только для пикселей ободка в 1/2-res."""
+    lut = _get_glass_lut(
+        half_w,
+        half_h,
+        max(1, int(round(radius_half))),
+        max(1.0, rim_width_half),
+        refraction_half,
+        chroma_half,
+        (0, 0, 0),
+        0.5,
+    )
+    em_flat = lut["edge_mix"].ravel()
+    rim_idx = np.flatnonzero(em_flat > 0.0).astype(np.int32)
+    flat_r = (lut["ry"] * half_w + lut["rx"]).ravel()[rim_idx].astype(np.int32)
+    flat_g = (lut["gy"] * half_w + lut["gx"]).ravel()[rim_idx].astype(np.int32)
+    flat_b = (lut["by"] * half_w + lut["bx"]).ravel()[rim_idx].astype(np.int32)
+    rim_em_q8 = np.rint(np.clip(em_flat[rim_idx], 0.0, 1.0) * 256.0).astype(np.uint16)
+    rim_inv_q8 = (256 - rim_em_q8).astype(np.uint16)
+    return {
+        "rim_idx": rim_idx,
+        "flat_r": flat_r,
+        "flat_g": flat_g,
+        "flat_b": flat_b,
+        "rim_em_q8": rim_em_q8,
+        "rim_inv_q8": rim_inv_q8,
+    }
+
+
+def _bake_glass_overlay_rgba(
+    lut_full: dict[str, Any],
+    outer_bg_rgb: tuple[int, int, int],
+    cards_overlay: Optional[tuple[np.ndarray, np.ndarray]],
+) -> Image.Image:
+    """Запекает inv_tint, add_layer, блики, cards_overlay и скруглённую маску в один RGBA-слой (1/1-res)."""
+    inv_tint = lut_full["inv_tint"]
+    add_layer = lut_full["add_layer"]
+    inside_mask = lut_full["inside_mask"]
+
+    if cards_overlay is not None:
+        c_rgb, c_alpha = cards_overlay
+        inv_c = 1.0 - c_alpha
+        eff_mul = inv_tint * inv_c
+        eff_add = add_layer * inv_c + c_rgb * c_alpha
+    else:
+        eff_mul = inv_tint
+        eff_add = add_layer
+
+    # alpha = 1 - eff_mul, но поднимаем на ярких 1px-бликах, чтобы fg = eff_add / alpha <= 255 без потери яркости
+    base_alpha = np.clip(1.0 - eff_mul[..., 0], 0.0, 1.0)
+    min_alpha_for_add = np.clip(np.max(eff_add, axis=-1) / 255.0, 0.0, 1.0)
+    alpha = np.maximum(base_alpha, min_alpha_for_add)
+
+    safe_alpha = np.maximum(alpha, 1e-4)[..., None]
+    fg_rgb = np.clip(eff_add / safe_alpha, 0.0, 255.0)
+
+    outer_arr = np.array(outer_bg_rgb, dtype=np.float32)[None, None, :]
+    rgb_final = np.where(inside_mask[..., None], fg_rgb, outer_arr)
+    alpha_final = np.where(inside_mask, alpha * 255.0, 255.0)
+
+    rgba = np.empty((inside_mask.shape[0], inside_mask.shape[1], 4), dtype=np.uint8)
+    rgba[..., :3] = np.rint(rgb_final).astype(np.uint8)
+    rgba[..., 3] = np.rint(np.clip(alpha_final, 0.0, 255.0)).astype(np.uint8)
+    return Image.fromarray(rgba, mode="RGBA")
+
+
+class GlassSessionRenderer:
+    """Гибридный рендерер Liquid Glass на одну сессию окна (1/2-res refract + 1/1-res C-композит Pillow)."""
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        *,
+        radius: int = 20,
+        blur_radius: float = 15.0,
+        rim_width: float = 26.0,
+        refraction_px: float = 14.0,
+        chroma_px: float = 2.5,
+        tint_rgb: tuple[int, int, int] = (12, 16, 30),
+        tint_alpha: float = 0.56,
+        outer_bg_rgb: tuple[int, int, int] = (1, 1, 1),
+        cards_overlay: Optional[tuple[np.ndarray, np.ndarray]] = None,
+    ) -> None:
+        self.width = max(1, int(width))
+        self.height = max(1, int(height))
+        self.half_w = max(1, self.width // 2)
+        self.half_h = max(1, self.height // 2)
+        self.quarter_w = max(1, self.width // 4)
+        self.quarter_h = max(1, self.height // 4)
+        self.blur_center_radius = max(1.0, blur_radius * 0.25)
+        self.blur_edge_radius = max(1.0, blur_radius * 0.14)
+
+        lut_full = _get_glass_lut(
+            self.width,
+            self.height,
+            radius,
+            rim_width,
+            refraction_px,
+            chroma_px,
+            tint_rgb,
+            tint_alpha,
+        )
+        self._overlay_rgba = _bake_glass_overlay_rgba(lut_full, outer_bg_rgb, cards_overlay)
+        self._half_lut = _get_half_refract_lut(
+            self.half_w,
+            self.half_h,
+            radius * 0.5,
+            rim_width * 0.5,
+            refraction_px * 0.5,
+            chroma_px * 0.5,
+        )
+
+    def render_frame(self, rgb: np.ndarray) -> Image.Image:
+        """Быстрый рендер из RGB uint8 массива (H, W, 3) в готовое изображение PIL."""
+        src_img = Image.fromarray(rgb, mode="RGB")
+        if src_img.size != (self.width, self.height):
+            src_img = src_img.resize((self.width, self.height), Image.Resampling.BILINEAR)
+        return self._render_pil(src_img)
+
+    def render_image(self, bg_image: Optional[Image.Image]) -> Image.Image:
+        """Рендер из PIL.Image (или градиентной заглушки при bg_image=None)."""
+        src = bg_image.convert("RGB") if bg_image is not None else make_fallback_backdrop(self.width, self.height)
+        if src.size != (self.width, self.height):
+            src = src.resize((self.width, self.height), Image.Resampling.BILINEAR)
+        return self._render_pil(src)
+
+    def _render_pil(self, src: Image.Image) -> Image.Image:
+        hw, hh = self.half_w, self.half_h
+        h_img = src.resize((hw, hh), Image.Resampling.BILINEAR)
+        q_img = h_img.resize((self.quarter_w, self.quarter_h), Image.Resampling.BILINEAR)
+
+        bc = np.asarray(
+            q_img.filter(ImageFilter.BoxBlur(radius=self.blur_center_radius)).resize((hw, hh), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
+        be = np.asarray(
+            h_img.filter(ImageFilter.BoxBlur(radius=self.blur_edge_radius)),
+            dtype=np.uint8,
+        )
+
+        hlut = self._half_lut
+        rim_idx = hlut["rim_idx"]
+        bc_f = bc.reshape(-1, 3)
+        out_h = bc_f.copy()
+        if rim_idx.size > 0:
+            be_f = be.reshape(-1, 3)
+            em_q8 = hlut["rim_em_q8"]
+            inv_q8 = hlut["rim_inv_q8"]
+            fr, fg, fb = hlut["flat_r"], hlut["flat_g"], hlut["flat_b"]
+            out_h[rim_idx, 0] = (
+                (be_f[fr, 0].astype(np.uint16) * em_q8 + bc_f[fr, 0].astype(np.uint16) * inv_q8 + 128) >> 8
+            ).astype(np.uint8)
+            out_h[rim_idx, 1] = (
+                (be_f[fg, 1].astype(np.uint16) * em_q8 + bc_f[fg, 1].astype(np.uint16) * inv_q8 + 128) >> 8
+            ).astype(np.uint8)
+            out_h[rim_idx, 2] = (
+                (be_f[fb, 2].astype(np.uint16) * em_q8 + bc_f[fb, 2].astype(np.uint16) * inv_q8 + 128) >> 8
+            ).astype(np.uint8)
+
+        up_img = Image.fromarray(out_h.reshape(hh, hw, 3), mode="RGB").resize(
+            (self.width, self.height), Image.Resampling.BILINEAR
+        )
+        up_img.paste(self._overlay_rgba, (0, 0), self._overlay_rgba)
+        return up_img
+
+
 def render_liquid_glass_panel(
     bg_image: Optional[Image.Image],
     width: int,
@@ -163,46 +338,20 @@ def render_liquid_glass_panel(
     cards_overlay: Optional[tuple[np.ndarray, np.ndarray]] = None,
 ) -> Image.Image:
     """Рендерит панель с оптическим Liquid Glass (размытие, преломление, хроматика, блики)."""
-    src = bg_image.convert("RGB") if bg_image is not None else make_fallback_backdrop(width, height)
-    if src.size != (width, height):
-        src = src.resize((width, height), Image.Resampling.BILINEAR)
-
-    # Быстрое размытие на половинном разрешении для плавного 10 FPS (визуально идентично полному)
-    half_w = max(1, width // 2)
-    half_h = max(1, height // 2)
-    small = src.resize((half_w, half_h), Image.Resampling.BILINEAR)
-    blur_center = np.asarray(
-        small.filter(ImageFilter.GaussianBlur(radius=blur_radius * 0.5)).resize((width, height), Image.Resampling.BILINEAR),
-        dtype=np.float32,
+    renderer = GlassSessionRenderer(
+        width,
+        height,
+        radius=radius,
+        blur_radius=blur_radius,
+        rim_width=rim_width,
+        refraction_px=refraction_px,
+        chroma_px=chroma_px,
+        tint_rgb=tint_rgb,
+        tint_alpha=tint_alpha,
+        outer_bg_rgb=outer_bg_rgb,
+        cards_overlay=cards_overlay,
     )
-    blur_edge = np.asarray(
-        small.filter(ImageFilter.GaussianBlur(radius=max(1.2, blur_radius * 0.18))).resize((width, height), Image.Resampling.BILINEAR),
-        dtype=np.float32,
-    )
-
-    lut = _get_glass_lut(width, height, radius, rim_width, refraction_px, chroma_px, tint_rgb, tint_alpha)
-    em = lut["edge_mix"]
-    inv_em = 1.0 - em
-
-    refracted = np.empty_like(blur_center)
-    refracted[..., 0] = blur_edge[lut["ry"], lut["rx"], 0] * em + blur_center[lut["ry"], lut["rx"], 0] * inv_em
-    refracted[..., 1] = blur_edge[lut["gy"], lut["gx"], 1] * em + blur_center[lut["gy"], lut["gx"], 1] * inv_em
-    refracted[..., 2] = blur_edge[lut["by"], lut["bx"], 2] * em + blur_center[lut["by"], lut["bx"], 2] * inv_em
-
-    glass = refracted * lut["inv_tint"] + lut["add_layer"]
-
-    if cards_overlay is not None:
-        c_rgb, c_alpha = cards_overlay
-        glass = glass * (1.0 - c_alpha) + c_rgb * c_alpha
-
-    glass_u8 = np.clip(glass, 0, 255).astype(np.uint8)
-    inside_mask = lut["inside_mask"]
-    out_arr = np.empty_like(glass_u8)
-    out_arr[..., 0] = np.where(inside_mask, glass_u8[..., 0], outer_bg_rgb[0])
-    out_arr[..., 1] = np.where(inside_mask, glass_u8[..., 1], outer_bg_rgb[1])
-    out_arr[..., 2] = np.where(inside_mask, glass_u8[..., 2], outer_bg_rgb[2])
-
-    return Image.fromarray(out_arr, mode="RGB")
+    return renderer.render_image(bg_image)
 
 
 def draw_glass_card(

@@ -246,5 +246,223 @@ def test_liquid_glass_panel_renders_refraction_and_rounded_corners():
     assert with_card.size == (220, 160)
 
 
+def test_dashboard_live_glass_paste_filters_stale_gen_and_size_and_stops_when_worker_dead(caplog):
+    import logging
+    from unittest.mock import MagicMock
+    from PIL import Image
+    from dicto.ui.dashboard import DashboardWindow
+
+    master = MagicMock()
+    win = MagicMock()
+    win.winfo_exists.return_value = True
+    photo = MagicMock()
+
+    dash = DashboardWindow(
+        master,
+        get_active_engine=lambda: "tinyasr",
+        get_calm_mode=lambda: False,
+        on_select_engine=lambda _e: None,
+        on_toggle_calm=lambda: None,
+        on_open_logs=lambda: None,
+        on_quit=lambda: None,
+    )
+    dash.window = win
+    dash._bg_photo = photo
+    dash._win_w = 100
+    dash._win_h = 80
+    dash._session_gen = 5
+    dash._session_live_glass = True
+
+    worker = MagicMock()
+    worker.is_alive.return_value = True
+    dash._worker = worker
+
+    # 1. Пустой mailbox -> 0 paste()
+    worker.pop_frame.return_value = None
+    assert dash._apply_pending_worker_frame(win) is False
+    assert photo.paste.call_count == 0
+
+    # 2. Старый session_gen -> отброшен
+    worker.pop_frame.return_value = (4, Image.new("RGB", (100, 80)))
+    assert dash._apply_pending_worker_frame(win) is False
+    assert photo.paste.call_count == 0
+
+    # 3. Неверный размер -> отброшен
+    worker.pop_frame.return_value = (5, Image.new("RGB", (90, 80)))
+    assert dash._apply_pending_worker_frame(win) is False
+    assert photo.paste.call_count == 0
+
+    # 4. Валидный кадр -> ровно один вызов photo.paste(img)
+    good_img = Image.new("RGB", (100, 80), (10, 20, 30))
+    worker.pop_frame.return_value = (5, good_img)
+    assert dash._apply_pending_worker_frame(win) is True
+    photo.paste.assert_called_once_with(good_img)
+
+    # 5. Мёртвый воркер -> одноразовый warning и остановка after(16, ...)
+    worker.is_alive.return_value = False
+    master.after.reset_mock()
+    with caplog.at_level(logging.WARNING):
+        dash._live_glass_tick(win)
+    assert master.after.call_count == 0
+    assert dash._live_after_id is None
+    assert any("остановлен" in rec.message for rec in caplog.records)
+
+
+def test_dashboard_refresh_backdrop_uses_worker_in_live_mode_and_withdraw_in_static_mode():
+    from unittest.mock import MagicMock
+    from dicto.ui.dashboard import DashboardWindow
+
+    master = MagicMock()
+    win = MagicMock()
+    win.winfo_exists.return_value = True
+    win.winfo_x.return_value = 320
+    win.winfo_y.return_value = 180
+    cv = MagicMock()
+
+    dash = DashboardWindow(
+        master,
+        get_active_engine=lambda: "tinyasr",
+        get_calm_mode=lambda: False,
+        on_select_engine=lambda _e: None,
+        on_toggle_calm=lambda: None,
+        on_open_logs=lambda: None,
+        on_quit=lambda: None,
+    )
+    dash.window = win
+    dash._canvas = cv
+    dash._bg_item_id = 1
+    dash._win_w = 420
+    dash._win_h = 560
+
+    # Ветка live_glass=True: только worker.update_rect, 0 синхронных capture_screen_region
+    worker = MagicMock()
+    worker.is_alive.return_value = True
+    dash._worker = worker
+    dash._session_live_glass = True
+
+    with patch("dicto.ui.dashboard.capture_screen_region") as mock_cap:
+        dash._refresh_backdrop_at_current_pos()
+    worker.update_rect.assert_called_once_with(320, 180, 420, 560, force=True)
+    assert mock_cap.call_count == 0
+    assert win.withdraw.call_count == 0
+
+    # Ветка static (live_glass=False или откат по D-08): withdraw -> capture -> deiconify
+    dash._session_live_glass = False
+    fake_photo = MagicMock()
+    with patch.object(dash, "_render_backdrop_for_rect", return_value=fake_photo) as mock_render:
+        dash._refresh_backdrop_at_current_pos()
+    win.withdraw.assert_called_once()
+    win.deiconify.assert_called_once()
+    mock_render.assert_called_once_with(320, 180, 420, 560, skip_if_unchanged=False)
+
+
+def test_dashboard_show_wda_refusal_falls_back_to_static_and_reopen_reuses_live_worker(caplog):
+    import logging
+    import tkinter as tk
+    from dicto.platform.base import CaptureResult, CaptureStatus, CursorContext
+    from dicto.ui.dashboard import DashboardWindow
+
+    try:
+        root = tk.Tk()
+        root.withdraw()
+    except tk.TclError:
+        return  # headless без Tk дисплея
+
+    class FakeCapturer:
+        active_backend = "dxgi"
+
+        def grab(self, x, y, w, h, *, force=False):
+            return CaptureResult(
+                status=CaptureStatus.FRAME,
+                frame=np.full((h, w, 3), 40, dtype=np.uint8),
+            )
+
+        def close(self) -> None:
+            pass
+
+    class FakePlatform:
+        def __init__(self, wda_result):
+            self.wda_result = wda_result
+            self.chrome_calls: list[dict] = []
+
+        def get_cursor_context(self) -> CursorContext:
+            return CursorContext(x=100, y=100, work_area=Rect(0, 0, 1920, 1032))
+
+        def create_screen_capturer(self):
+            return FakeCapturer()
+
+        def apply_window_chrome(self, hwnd: int, **kwargs):
+            self.chrome_calls.append(kwargs)
+            return self.wda_result
+
+    try:
+        # 1. Отказ WDA_EXCLUDEFROMCAPTURE (False) -> warning + статичный откат (воркер остановлен)
+        plat_deny = FakePlatform(wda_result=False)
+        dash_deny = DashboardWindow(
+            root,
+            get_active_engine=lambda: "tinyasr",
+            get_calm_mode=lambda: False,
+            on_select_engine=lambda _e: None,
+            on_toggle_calm=lambda: None,
+            on_open_logs=lambda: None,
+            on_quit=lambda: None,
+            platform=plat_deny,
+            get_live_glass=lambda: True,
+        )
+        with caplog.at_level(logging.WARNING):
+            dash_deny.show()
+        assert plat_deny.chrome_calls and plat_deny.chrome_calls[0].get("exclude_from_capture") is True
+        assert dash_deny._session_live_glass is False
+        assert dash_deny._worker is None
+        assert any("отказалась скрывать" in rec.message for rec in caplog.records)
+        dash_deny.close()
+
+        # 2. Успешный WDA (True) -> живой воркер, _reopen() переиспользует его, close() сбрасывает
+        plat_ok = FakePlatform(wda_result=True)
+        dash_ok = DashboardWindow(
+            root,
+            get_active_engine=lambda: "tinyasr",
+            get_calm_mode=lambda: False,
+            on_select_engine=lambda _e: None,
+            on_toggle_calm=lambda: None,
+            on_open_logs=lambda: None,
+            on_quit=lambda: None,
+            platform=plat_ok,
+            get_live_glass=lambda: True,
+        )
+        dash_ok.show()
+        w1 = dash_ok._worker
+        gen1 = dash_ok._session_gen
+        assert dash_ok._session_live_glass is True
+        assert w1 is not None and w1.is_alive()
+
+        dash_ok._reopen()
+        assert dash_ok._worker is w1
+        assert dash_ok._session_gen > gen1
+
+        dash_ok.close()
+        assert dash_ok._worker is None
+
+        # 3. Статичный режим (get_live_glass=False) -> воркер не создаётся
+        dash_static = DashboardWindow(
+            root,
+            get_active_engine=lambda: "tinyasr",
+            get_calm_mode=lambda: False,
+            on_select_engine=lambda _e: None,
+            on_toggle_calm=lambda: None,
+            on_open_logs=lambda: None,
+            on_quit=lambda: None,
+            platform=plat_ok,
+            get_live_glass=lambda: False,
+        )
+        with patch("dicto.ui.dashboard.capture_screen_region", return_value=None):
+            dash_static.show()
+        assert dash_static._worker is None
+        assert dash_static._session_live_glass is False
+        dash_static.close()
+    finally:
+        root.destroy()
+
+
 
 

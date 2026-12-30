@@ -6,11 +6,14 @@ import sys
 from typing import Optional
 
 from dicto.platform.base import (
+    CaptureResult,
+    CaptureStatus,
     ClipboardSnapshot,
     CursorContext,
     PlatformAdapter,
     Point,
     Rect,
+    ScreenCapturer,
     SingleInstanceGuard,
     SoundCue,
 )
@@ -41,11 +44,14 @@ def reset_platform_cache() -> None:
 
 
 __all__ = [
+    "CaptureResult",
+    "CaptureStatus",
     "ClipboardSnapshot",
     "CursorContext",
     "PlatformAdapter",
     "Point",
     "Rect",
+    "ScreenCapturer",
     "SingleInstanceGuard",
     "SoundCue",
     "get_platform",
