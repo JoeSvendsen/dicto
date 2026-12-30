@@ -120,3 +120,27 @@ def test_app_ai_lookup_shows_floating_card_and_recovers_on_error(tmp_path, monke
     assert app.state.current_mode == DictationMode.IDLE
     assert app.state.is_draining is False
     assert fake_card.show_error.call_count == 1
+
+
+def test_build_tray_menu_constructs_valid_pystray_menu():
+    from dicto.ui.tray import build_tray_menu
+
+    selected: list[str] = []
+    menu = build_tray_menu(
+        get_active_engine=lambda: "tinyasr",
+        get_calm_mode=lambda: False,
+        on_select_engine=selected.append,
+        on_toggle_calm=lambda: None,
+        on_open_dashboard=lambda: None,
+        on_open_logs=lambda: None,
+        on_restart=lambda: None,
+        on_quit=lambda: None,
+    )
+    items = list(menu.items)
+    asr_submenu = next(i.submenu for i in items if i.text == "Движок ASR")
+    eng_items = list(asr_submenu.items)
+    assert len(eng_items) == 2
+    assert eng_items[0].checked is True
+    assert eng_items[1].checked is False
+    eng_items[1](None)
+    assert selected == ["whisper"]

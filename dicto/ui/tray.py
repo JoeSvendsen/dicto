@@ -42,11 +42,21 @@ def build_tray_menu(
     """Формирует меню pystray с синхронным выбором ASR-движка."""
     import pystray
 
+    def _make_select_action(engine_id: str) -> Callable:
+        def _action(_icon, _item) -> None:
+            on_select_engine(engine_id)
+        return _action
+
+    def _make_checked(engine_id: str) -> Callable:
+        def _checked(_item) -> bool:
+            return get_active_engine() == engine_id
+        return _checked
+
     engine_items = [
         pystray.MenuItem(
             label,
-            lambda _icon, _item, e=eng_id: on_select_engine(e),
-            checked=lambda _item, e=eng_id: get_active_engine() == e,
+            _make_select_action(eng_id),
+            checked=_make_checked(eng_id),
             radio=True,
         )
         for eng_id, label in available_engine_items()
