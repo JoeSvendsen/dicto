@@ -81,11 +81,10 @@ Backward-compatible entry wrappers `whisper-dictate.py` and `whisper-transcribe.
    cd dicto
    chmod +x install.sh start_dicto.sh
    ```
-2. Run the installer (add `--build-tinyasr` if you have Rust installed, or place a prebuilt `libtinyasr.dylib` into `models/tinyasr/`):
+2. Run the unified installer (downloads prebuilt `libtinyasr.dylib` for Apple Silicon / Intel from [Release v2.0.0](https://github.com/JoeSvendsen/dicto/releases/tag/v2.0.0) with SHA-256 verification — **no Rust required**):
    ```bash
-   ./install.sh --build-tinyasr
+   ./install.sh
    ```
-   *(Prebuilt `libtinyasr.dylib` for Apple Silicon `arm64` and Intel `x86_64` can also be built via the GitHub Actions workflow `.github/workflows/build-tinyasr-macos.yml`.)*
 3. Grant macOS permissions in **System Settings → Privacy & Security**:
    - **Microphone** (for voice dictation)
    - **Accessibility** (for global hotkeys & `Cmd+V` paste)

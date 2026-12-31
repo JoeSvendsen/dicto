@@ -16,6 +16,7 @@ import argparse
 import gzip
 import hashlib
 import os
+import platform as std_platform
 import shutil
 import subprocess
 import sys
@@ -41,6 +42,16 @@ TINYASR_REPO_URL = "https://github.com/dkaraush/tinyasr"
 TINYASR_WEIGHTS_GZ_URL = "https://github.com/dkaraush/tinyasr/releases/latest/download/en-ru-uk.tzf.gz"
 DEFAULT_TINYASR_DLL_URL = "https://github.com/JoeSvendsen/dicto/releases/download/v2.0.0/tinyasr.dll"
 DEFAULT_TINYASR_DLL_SHA256 = "4d9da84fd71ac86b30e3893e5f4afdf160f2c4f354f026f7efbdf687335c838b"
+DEFAULT_TINYASR_MACOS_RELEASES = {
+    "arm64": (
+        "https://github.com/JoeSvendsen/dicto/releases/download/v2.0.0/libtinyasr-macos-arm64.dylib",
+        "76470d03868b86c528fb62ff67a8061e40ea0f6ce976fdc5244f2722564a8152",
+    ),
+    "x86_64": (
+        "https://github.com/JoeSvendsen/dicto/releases/download/v2.0.0/libtinyasr-macos-x86_64.dylib",
+        "1065b18813483a29c3998288323299494f558236ce96106fd87dbd1726b49e16",
+    ),
+}
 SILERO_VAD_URL = "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
 LLAMA_CPP_CU124_INDEX = "https://abetlen.github.io/llama-cpp-python/whl/cu124"
 
@@ -241,15 +252,15 @@ def ensure_tinyasr_dll(
 
     url = tinyasr_url or os.environ.get("DICTO_TINYASR_DLL_URL", "").strip() or None
     sha = tinyasr_sha256 or os.environ.get("DICTO_TINYASR_DLL_SHA256", "").strip() or None
-    if (
-        not url
-        and not build_tinyasr
-        and sys.platform == "win32"
-        and DEFAULT_TINYASR_DLL_URL
-        and DEFAULT_TINYASR_DLL_SHA256
-    ):
-        url = DEFAULT_TINYASR_DLL_URL
-        sha = DEFAULT_TINYASR_DLL_SHA256
+    if not url and not build_tinyasr:
+        if sys.platform == "win32" and DEFAULT_TINYASR_DLL_URL and DEFAULT_TINYASR_DLL_SHA256:
+            url = DEFAULT_TINYASR_DLL_URL
+            sha = DEFAULT_TINYASR_DLL_SHA256
+        elif sys.platform == "darwin":
+            arch_key = "arm64" if std_platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+            mac_rel = DEFAULT_TINYASR_MACOS_RELEASES.get(arch_key)
+            if mac_rel:
+                url, sha = mac_rel
 
     if url:
         if not sha and not allow_unverified_dll:

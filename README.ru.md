@@ -81,11 +81,10 @@
    cd dicto
    chmod +x install.sh start_dicto.sh
    ```
-2. Запустите установщик (с флагом `--build-tinyasr`, если установлен Rust, либо положите готовый `libtinyasr.dylib` в `models/tinyasr/`):
+2. Запустите единый установщик (сам скачает готовую `libtinyasr.dylib` под Apple Silicon или Intel из [релиза v2.0.0](https://github.com/JoeSvendsen/dicto/releases/tag/v2.0.0) с проверкой SHA-256 — **устанавливать Rust не нужно**):
    ```bash
-   ./install.sh --build-tinyasr
+   ./install.sh
    ```
-   *(Готовые сборки `libtinyasr.dylib` под Apple Silicon `arm64` и Intel `x86_64` также собираются автоматически через GitHub Actions `.github/workflows/build-tinyasr-macos.yml`.)*
 3. Выдайте разрешения macOS в **Системные настройки → Конфиденциальность и безопасность**:
    - **Микрофон** (для диктовки)
    - **Универсальный доступ (Accessibility)** (для глобальных хоткеев и вставки `Cmd+V`)
