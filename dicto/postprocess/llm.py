@@ -136,7 +136,15 @@ class LlamaCppBackend(BaseLLMBackend):
             self._loaded = False
             return False
 
-    def generate(self, prompt: str, max_tokens: int = 2048, temperature: float = 0.1) -> str:
+    def generate(
+        self,
+        prompt: str,
+        max_tokens: int = 2048,
+        temperature: float = 0.0,
+        top_k: int = 20,
+        top_p: float = 0.9,
+        repeat_penalty: float = 1.02,
+    ) -> str:
         if not self._loaded or self._llm is None:
             raise RuntimeError("Бэкенд не инициализирован.")
 
@@ -144,8 +152,10 @@ class LlamaCppBackend(BaseLLMBackend):
             prompt,
             max_tokens=max_tokens,
             temperature=temperature,
-            top_p=0.9,
-            stop=["Исходная речь:", "<|im_end|>", "###", "<|endoftext|>"],
+            top_k=top_k,
+            top_p=top_p,
+            repeat_penalty=repeat_penalty,
+            stop=["Input:", "Исходная речь:", "<|im_end|>", "###", "<|endoftext|>"],
             echo=False,
         )
         choice = output["choices"][0]

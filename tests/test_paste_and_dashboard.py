@@ -156,7 +156,7 @@ def test_build_system_prompt_injects_deduped_vocabulary():
     assert build_system_prompt(DEFAULT_SYSTEM_PROMPT, None) == DEFAULT_SYSTEM_PROMPT
 
     prompt = build_system_prompt(DEFAULT_SYSTEM_PROMPT, ["Dicto", "TinyASR", "dicto", " start_dicto.bat "])
-    assert "СЛОВАРЬ ТЕРМИНОВ ПОЛЬЗОВАТЕЛЯ" in prompt
+    assert "<user_vocabulary>" in prompt
     assert "Dicto, TinyASR, start_dicto.bat" in prompt
     assert prompt.count("Dicto") == 1
 
@@ -205,9 +205,9 @@ def test_post_processor_live_vocabulary_and_context_prompt():
     assert "FastAPI" in pp.system_prompt
 
     prompt = pp._build_prompt("Запустим сервер.", recent_context=["Настраиваем FastAPI бэкенд."])
-    assert "Предыдущие фразы" in prompt
+    assert "Recent context" in prompt
     assert "Настраиваем FastAPI бэкенд." in prompt
-    assert 'Исходная речь: "Запустим сервер."' in prompt
+    assert 'Input: "Запустим сервер."' in prompt
 
 
 def test_i18n_languages_and_resolution():

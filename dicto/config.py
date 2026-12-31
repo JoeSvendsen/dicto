@@ -61,6 +61,7 @@ def default_config() -> dict[str, Any]:
             "device": "auto",
             "compute_type": "auto",
             "language": DEFAULT_LANGUAGE,
+            "beam_size": None,
             "initial_prompt": "",
         },
         "tinyasr": {

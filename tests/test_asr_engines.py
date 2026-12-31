@@ -124,7 +124,7 @@ def test_resolve_asr_config_defaults_and_explicit_threads():
     assert resolved["tinyasr_dir"] == DEFAULT_TINYASR_DIR
     assert resolved["tinyasr_threads"] is None
     assert resolved["tinyasr_langs"] == "ru,en"
-    assert resolved["tinyasr_beam"] == 0
+    assert resolved["tinyasr_beam"] == 4
 
     assert resolve_asr_config({"asr": {"tinyasr_threads": 0}})["tinyasr_threads"] == 0
     assert resolve_asr_config({"asr": {"tinyasr_threads": 1}})["tinyasr_threads"] == 1

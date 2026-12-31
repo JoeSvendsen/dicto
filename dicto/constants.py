@@ -24,9 +24,15 @@ SUPPORTED_ENGINES = ("tinyasr", "whisper")
 DEFAULT_WHISPER_MODEL = "large-v3-turbo"
 ALLOWED_WHISPER_MODELS = ("large-v3-turbo",)
 FORBIDDEN_LEGACY_WHISPER_MODELS = ("small", "base")
+DEFAULT_WHISPER_BEAM_CUDA = 3
+DEFAULT_WHISPER_BEAM_CPU = 1
+DEFAULT_WHISPER_INITIAL_PROMPTS = {
+    "ru": "Привет! Давай обсудим задачу, проверим детали и запишем всё грамотно, с правильной пунктуацией.",
+    "en": "Hello! Let's discuss the task, check the details, and write everything clearly with proper punctuation.",
+}
 DEFAULT_LANGUAGE = "ru"
 DEFAULT_TINYASR_LANGS = "ru,en"
-DEFAULT_TINYASR_BEAM = 0
+DEFAULT_TINYASR_BEAM = 4
 TINYASR_SAMPLE_RATE = 16000
 
 # Параметры завершения работы

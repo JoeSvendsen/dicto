@@ -251,13 +251,13 @@ class DummyPostProcessorBackend:
             inst = match_ve.group(1).strip()
             if inst in self.responses:
                 return self.responses[inst]
-        match = re.search(r'<\|im_start\|>user\s*?\n\s*?Исходная речь:\s*"(.*?)"', prompt, re.DOTALL)
+        match = re.search(r'(?:Input|Исходная речь):\s*"(.*?)"', prompt, re.DOTALL)
         if match:
             user_text = match.group(1).strip()
             if user_text in self.responses:
                 return self.responses[user_text]
         for k, v in self.responses.items():
-            if f'Исходная речь: "{k}"' in prompt:
+            if f'Input: "{k}"' in prompt or f'Исходная речь: "{k}"' in prompt:
                 return v
         return "Тестовый очищенный текст"
 

@@ -7,7 +7,13 @@ import time
 from typing import Any, Callable, Optional
 
 from dicto.platform import ClipboardSnapshot, PlatformAdapter, SoundCue
-from dicto.postprocess.rules import apply_rules_pipeline
+from dicto.postprocess.rules import (
+    apply_rules_pipeline,
+    apply_spoken_punctuation,
+    apply_word_corrections,
+    capitalize_sentences,
+    remove_trailing_period,
+)
 from dicto.state import AppState, DictationMode
 
 logger = logging.getLogger("dicto.modes")
@@ -70,10 +76,15 @@ def process_dictation_text(
 
     pp = state.post_processor
     if pp is not None and getattr(pp, "enabled", False) and getattr(pp, "is_ready", False):
+        pre_text = apply_spoken_punctuation(raw_text, text_rules.get("spoken_punctuation"))
+        pre_text = apply_word_corrections(pre_text, text_rules.get("word_corrections"))
         try:
-            processed = pp.process(raw_text, recent_context=recent_context)
+            processed = pp.process(pre_text, recent_context=recent_context)
         except TypeError:
-            processed = pp.process(raw_text)
+            processed = pp.process(pre_text)
+        processed = capitalize_sentences(processed)
+        if short_max > 0:
+            processed = remove_trailing_period(processed, max_words=short_max)
         if processed != raw_text:
             logger.info("[POST-PROC] %r -> %r", raw_text[:160], processed[:160])
         return processed

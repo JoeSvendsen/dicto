@@ -161,11 +161,27 @@ class DictoApp:
             audio_proc = audio_raw
 
         padded = apply_tail_fade_and_padding(audio_proc, sample_rate=sample_rate)
-        hallucinations = self.config.get("text_rules", {}).get("hallucination_phrases")
+        text_rules_cfg = self.config.get("text_rules", {}) if isinstance(self.config.get("text_rules"), dict) else {}
+        hallucinations = text_rules_cfg.get("hallucination_phrases")
         whisper_cfg = self.config.get("whisper", {})
+        hotwords_list: list[str] = []
+        raw_vocab = text_rules_cfg.get("vocabulary")
+        if isinstance(raw_vocab, list):
+            hotwords_list.extend(str(x).strip() for x in raw_vocab if str(x).strip())
+        elif isinstance(raw_vocab, str):
+            hotwords_list.extend(p.strip() for p in raw_vocab.split(",") if p.strip())
+        raw_terms = text_rules_cfg.get("project_terms")
+        if isinstance(raw_terms, list):
+            for item in raw_terms:
+                if isinstance(item, (list, tuple)) and len(item) == 2 and str(item[1]).strip():
+                    hotwords_list.append(str(item[1]).strip())
+                elif isinstance(item, dict) and str(item.get("replacement", "")).strip():
+                    hotwords_list.append(str(item["replacement"]).strip())
         context = {
             "initial_prompt": whisper_cfg.get("initial_prompt", ""),
             "language": whisper_cfg.get("language", "ru"),
+            "beam_size": whisper_cfg.get("beam_size"),
+            "hotwords": hotwords_list,
             "filter_hallucinations": lambda segs: filter_hallucinations(segs, phrases=hallucinations),
         }
         with self.state.model_lock:

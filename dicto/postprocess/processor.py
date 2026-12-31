@@ -23,6 +23,7 @@ from dicto.postprocess.prompts import (
     TRANSFORMATION_SYSTEM_PROMPT,
     build_system_prompt,
     calculate_lookup_max_tokens,
+    sanitize_dictation_response,
     sanitize_lookup_response,
     sanitize_transformation_response,
 )
@@ -63,7 +64,7 @@ class SmartPostProcessor:
         enabled: bool = True,
         timeout_sec: float = 2.5,
         n_ctx: int = 4096,
-        temperature: float = 0.1,
+        temperature: float = 0.0,
         max_tokens: int = 2048,
         system_prompt: Optional[str] = None,
         min_overlap_ratio: float = 0.40,
@@ -268,15 +269,15 @@ class SmartPostProcessor:
             lines = "\n".join(f"- {p}" for p in recent_context if p and p.strip())
             if lines:
                 ctx_block = (
-                    "Предыдущие фразы (ТОЛЬКО для понимания темы и терминов, НЕ повторяй их в ответе):\n"
+                    "Recent context (ONLY for topic and terminology, DO NOT repeat in output):\n"
                     f"{lines}\n\n"
                 )
         return (
             f"<|im_start|>system\n{self.system_prompt}<|im_end|>\n"
             f"<|im_start|>user\n"
             f"{ctx_block}"
-            f'Исходная речь: "{raw_text}"\n'
-            f"Исправленный вариант:<|im_end|>\n"
+            f'Input: "{raw_text}"\n'
+            f"Output:<|im_end|>\n"
             f"<|im_start|>assistant\n"
         )
 
@@ -310,7 +311,7 @@ class SmartPostProcessor:
             prompt = self._build_prompt(text_clean, recent_context=recent_context)
             effective_max_tokens = self.calculate_max_tokens(len(words))
             candidate = self.backend.generate(prompt, max_tokens=effective_max_tokens, temperature=self.temperature)
-            candidate = candidate.strip().strip('"').strip("'")
+            candidate = sanitize_dictation_response(candidate)
 
             if getattr(self.backend, "last_finish_reason", None) == "length":
                 logger.warning("[POST-PROC-TRUNCATED] SLM output truncated. Fallback.")
@@ -461,7 +462,7 @@ def create_post_processor(config: Optional[dict] = None) -> SmartPostProcessor:
         enabled=enabled,
         timeout_sec=float(sp_cfg.get("timeout_sec", 2.5)),
         n_ctx=int(sp_cfg.get("n_ctx", 2048)),
-        temperature=float(sp_cfg.get("temperature", 0.1)),
+        temperature=float(sp_cfg.get("temperature", 0.0)),
         max_tokens=int(sp_cfg.get("max_tokens", 2048)),
         min_overlap_ratio=float(sp_cfg.get("min_overlap_ratio", 0.40)),
         config=sp_cfg,

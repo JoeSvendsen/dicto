@@ -110,3 +110,61 @@ def test_default_n_threads_has_no_cap_at_4(monkeypatch):
     monkeypatch.setattr(llm_mod.os, "cpu_count", lambda: 16)
     assert resolve_default_n_threads(None) == 8
     assert resolve_default_n_threads(12) == 12
+
+
+def test_sanitize_dictation_response_strips_cjk_prefix_and_quotes():
+    from dicto.postprocess import sanitize_dictation_response
+
+    assert sanitize_dictation_response('Output: "Привет мир 测试!"') == "Привет мир !"
+    assert sanitize_dictation_response("«Hello world»") == "Hello world"
+    assert sanitize_dictation_response("Исправленный вариант: Тест прошёл.") == "Тест прошёл."
+
+
+def test_llama_cpp_generate_uses_strict_sampling_params():
+    backend = LlamaCppBackend()
+    calls = []
+
+    def fake_llm(prompt, **kwargs):
+        calls.append((prompt, kwargs))
+        return {"choices": [{"text": "Clean text.", "finish_reason": "stop"}]}
+
+    backend._llm = fake_llm
+    backend._loaded = True
+    out = backend.generate("prompt")
+    assert out == "Clean text."
+    _, kwargs = calls[0]
+    assert kwargs["temperature"] == 0.0
+    assert kwargs["top_k"] == 20
+    assert kwargs["repeat_penalty"] == 1.02
+    assert "Input:" in kwargs["stop"]
+
+
+def test_process_dictation_text_runs_rules_around_slm():
+    from dicto.modes.common import process_dictation_text
+    from dicto.state import AppState
+
+    seen_inputs = []
+
+    class RecordingBackend(DummyPostProcessorBackend):
+        def generate(self, prompt: str, max_tokens: int = 2048, temperature: float = 0.05) -> str:
+            seen_inputs.append(prompt)
+            return "привет, dicto."
+
+    backend = RecordingBackend()
+    sp = SmartPostProcessor(backend=backend, enabled=True, mode="slm")
+    sp.initialize()
+    st = AppState()
+    st.post_processor = sp
+
+    cfg = {
+        "text_rules": {
+            "spoken_punctuation": {r"[\s,]*(?:запятая)[\s,]*": ", ", r"[\s,]*(?:точка)": "."},
+            "word_corrections": {r"\bдикто\b": "dicto"},
+        },
+        "audio": {"short_text_max_words": 3},
+    }
+    res = process_dictation_text("привет запятая дикто точка", st, config=cfg)
+    # До Qwen: spoken_punctuation + word_corrections -> 'привет, dicto.'
+    assert any('Input: "привет, dicto."' in p for p in seen_inputs)
+    # После Qwen: капитализация + удаление конечной точки на короткой фразе (<= 3 слов)
+    assert res == "Привет, dicto"

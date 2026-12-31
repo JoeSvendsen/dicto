@@ -11,9 +11,47 @@ from typing import Any, Iterator, Optional
 import numpy as np
 
 from dicto.asr.base import ALLOWED_WHISPER_MODELS, DEFAULT_LANGUAGE, DEFAULT_WHISPER_MODEL
+from dicto.constants import (
+    DEFAULT_WHISPER_BEAM_CPU,
+    DEFAULT_WHISPER_BEAM_CUDA,
+    DEFAULT_WHISPER_INITIAL_PROMPTS,
+)
 from dicto.hardware import resolve_whisper_device
 
 logger = logging.getLogger("dicto.asr.whisper")
+
+
+def _resolve_beam_size(requested_beam: Any, device: str) -> int:
+    if isinstance(requested_beam, int) and not isinstance(requested_beam, bool) and requested_beam > 0:
+        return requested_beam
+    return DEFAULT_WHISPER_BEAM_CUDA if str(device or "").strip().lower() == "cuda" else DEFAULT_WHISPER_BEAM_CPU
+
+
+def _resolve_initial_prompt(raw_prompt: Any, language: Optional[str]) -> str:
+    cleaned = str(raw_prompt or "").strip()
+    if cleaned:
+        return cleaned
+    lang_key = str(language or "").strip().lower().split("-")[0]
+    return DEFAULT_WHISPER_INITIAL_PROMPTS.get(lang_key, "")
+
+
+def _normalize_hotwords(raw_hotwords: Any) -> Optional[str]:
+    if not raw_hotwords:
+        return None
+    if isinstance(raw_hotwords, str):
+        items = [p.strip() for p in raw_hotwords.split(",") if p.strip()]
+    elif isinstance(raw_hotwords, (list, tuple, set)):
+        items = [str(x).strip() for x in raw_hotwords if str(x).strip()]
+    else:
+        return None
+    seen: set[str] = set()
+    unique: list[str] = []
+    for term in items:
+        key = term.lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(term)
+    return ", ".join(unique) if unique else None
 
 
 def _assert_allowed_model(model_size: str) -> str:
@@ -111,15 +149,16 @@ class WhisperEngine:
             self.load()
 
         context = context or {}
-        initial_prompt = context.get("initial_prompt", "")
+        lang = context.get("language") or self.language
+        initial_prompt = _resolve_initial_prompt(context.get("initial_prompt", ""), lang)
+        beam_size = _resolve_beam_size(context.get("beam_size"), self.device)
+        hotwords = _normalize_hotwords(context.get("hotwords"))
         filter_fn = context.get("filter_hallucinations")
         process_fn = context.get("process_segments_and_punctuation")
-        lang = context.get("language") or self.language
 
-        segments, _info = self.model.transcribe(
-            audio_data,
+        transcribe_kwargs: dict[str, Any] = dict(
             language=lang,
-            beam_size=1,
+            beam_size=beam_size,
             vad_filter=True,
             vad_parameters=dict(
                 min_silence_duration_ms=500,
@@ -127,7 +166,15 @@ class WhisperEngine:
             ),
             condition_on_previous_text=False,
             initial_prompt=initial_prompt,
+            repetition_penalty=1.05,
+            no_repeat_ngram_size=3,
+            no_speech_threshold=0.6,
+            compression_ratio_threshold=2.2,
         )
+        if hotwords:
+            transcribe_kwargs["hotwords"] = hotwords
+
+        segments, _info = self.model.transcribe(audio_data, **transcribe_kwargs)
 
         segments_list = list(segments)
         if filter_fn:

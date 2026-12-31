@@ -5,6 +5,7 @@
     "device": "auto",
     "compute_type": "auto",
     "language": "ru",
+    "beam_size": null,
     "initial_prompt": ""
   },
   "tinyasr": {

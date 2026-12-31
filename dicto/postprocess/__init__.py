@@ -22,6 +22,7 @@ from dicto.postprocess.prompts import (
     LOOKUP_SYSTEM_PROMPT,
     TRANSFORMATION_SYSTEM_PROMPT,
     calculate_lookup_max_tokens,
+    sanitize_dictation_response,
     sanitize_lookup_response,
     sanitize_transformation_response,
 )
@@ -68,6 +69,7 @@ __all__ = [
     "remove_trailing_period",
     "resolve_default_n_threads",
     "resolve_model_path",
+    "sanitize_dictation_response",
     "sanitize_lookup_response",
     "sanitize_transformation_response",
 ]
