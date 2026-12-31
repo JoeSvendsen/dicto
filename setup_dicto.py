@@ -181,6 +181,18 @@ def ensure_config_file(
     return save_config(data_dir, cfg, target_path=cfg_path)
 
 
+def _expected_tinyasr_lib_filename() -> str:
+    """Возвращает имя нативной библиотеки TinyASR для текущей ОС (tinyasr.dll / libtinyasr.dylib)."""
+    try:
+        return get_platform().shared_lib_filename("tinyasr")
+    except NotImplementedError:
+        if sys.platform == "darwin":
+            return "libtinyasr.dylib"
+        if sys.platform == "win32":
+            return "tinyasr.dll"
+        return "libtinyasr.so"
+
+
 def _try_build_tinyasr_from_source(dest_dll: Path) -> bool:
     cargo = shutil.which("cargo")
     rustc = shutil.which("rustc")
@@ -188,6 +200,7 @@ def _try_build_tinyasr_from_source(dest_dll: Path) -> bool:
         return False
     import tempfile
 
+    lib_filename = dest_dll.name
     with tempfile.TemporaryDirectory(prefix="dicto-tinyasr-build-") as tmp_dir:
         repo_dir = Path(tmp_dir) / "tinyasr"
         subprocess.run(["git", "clone", "--depth", "1", TINYASR_REPO_URL, str(repo_dir)], check=True)
@@ -196,11 +209,11 @@ def _try_build_tinyasr_from_source(dest_dll: Path) -> bool:
             cwd=str(repo_dir),
             check=True,
         )
-        built = repo_dir / "target" / "release" / "tinyasr.dll"
+        built = repo_dir / "target" / "release" / lib_filename
         if not built.exists() or built.stat().st_size <= 0:
             return False
         dest_dll.parent.mkdir(parents=True, exist_ok=True)
-        part = dest_dll.with_suffix(".dll.part")
+        part = dest_dll.with_suffix(dest_dll.suffix + ".part")
         try:
             shutil.copy2(built, part)
             os.replace(part, dest_dll)
@@ -219,49 +232,56 @@ def ensure_tinyasr_dll(
     allow_unverified_dll: bool = False,
     build_tinyasr: bool = False,
 ) -> bool:
-    """Цепочка поставки tinyasr.dll: локальный -> URL+SHA-256 -> Cargo -> честная диагностика."""
-    dest_dll = tinyasr_dir / "tinyasr.dll"
+    """Цепочка поставки TinyASR (tinyasr.dll / libtinyasr.dylib): локальный -> URL+SHA-256 -> Cargo -> диагностика."""
+    lib_filename = _expected_tinyasr_lib_filename()
+    dest_dll = tinyasr_dir / lib_filename
     if dest_dll.exists() and dest_dll.stat().st_size > 0:
         print(f"Using existing {dest_dll}")
         return True
 
     url = tinyasr_url or os.environ.get("DICTO_TINYASR_DLL_URL", "").strip() or None
     sha = tinyasr_sha256 or os.environ.get("DICTO_TINYASR_DLL_SHA256", "").strip() or None
-    if not url and not build_tinyasr and DEFAULT_TINYASR_DLL_URL and DEFAULT_TINYASR_DLL_SHA256:
+    if (
+        not url
+        and not build_tinyasr
+        and sys.platform == "win32"
+        and DEFAULT_TINYASR_DLL_URL
+        and DEFAULT_TINYASR_DLL_SHA256
+    ):
         url = DEFAULT_TINYASR_DLL_URL
         sha = DEFAULT_TINYASR_DLL_SHA256
 
     if url:
         if not sha and not allow_unverified_dll:
             print(
-                "ERROR: Downloading tinyasr.dll requires --tinyasr-sha256 "
+                f"ERROR: Downloading {lib_filename} requires --tinyasr-sha256 "
                 "(or pass --allow-unverified-dll explicitly).",
                 file=sys.stderr,
             )
             return False
         try:
             download_file_atomic(url, dest_dll, expected_sha256=sha)
-            print(f"Downloaded tinyasr.dll -> {dest_dll}")
+            print(f"Downloaded {lib_filename} -> {dest_dll}")
             return True
         except Exception as exc:
-            print(f"ERROR: Failed to download tinyasr.dll: {exc}", file=sys.stderr)
+            print(f"ERROR: Failed to download {lib_filename}: {exc}", file=sys.stderr)
             return False
 
     if build_tinyasr:
         try:
             if _try_build_tinyasr_from_source(dest_dll):
-                print(f"Built tinyasr.dll -> {dest_dll}")
+                print(f"Built {lib_filename} -> {dest_dll}")
                 return True
         except Exception as exc:
-            print(f"ERROR: Failed to build tinyasr.dll from source: {exc}", file=sys.stderr)
+            print(f"ERROR: Failed to build {lib_filename} from source: {exc}", file=sys.stderr)
             return False
 
     print(
-        f"ERROR: tinyasr.dll not found at {dest_dll}.\n"
-        f"To install TinyASR on Windows x64 without Rust:\n"
-        f"  1. Place a prebuilt tinyasr.dll (x64) into: {tinyasr_dir}\n"
+        f"ERROR: {lib_filename} not found at {dest_dll}.\n"
+        f"To install TinyASR without Rust:\n"
+        f"  1. Place a prebuilt {lib_filename} into: {tinyasr_dir}\n"
         f"  2. Or rerun with: --tinyasr-url <URL> --tinyasr-sha256 <SHA256>\n"
-        f"  3. Or install Rust + MSVC and rerun with: --build-tinyasr (source: {TINYASR_REPO_URL})",
+        f"  3. Or install Rust and rerun with: --build-tinyasr (source: {TINYASR_REPO_URL})",
         file=sys.stderr,
     )
     return False

@@ -1,6 +1,6 @@
 # Dicto
 
-Локальный голосовой помощник для Windows: диктовка, голосовое редактирование, всплывающий AI-анализ и расшифровка медиафайлов. Работает **и на обычных ноутбуках без видеокарты (CPU), и на ПК с NVIDIA GPU (CUDA)**.
+Локальный голосовой помощник для **Windows 10/11** и **macOS (Beta)**: диктовка, голосовое редактирование, всплывающий AI-анализ и расшифровка медиафайлов. Работает **и на обычных ноутбуках без видеокарты (CPU), и на ПК с NVIDIA GPU (CUDA)**.
 
 **[English version (README.md)](README.md)**
 
@@ -72,6 +72,28 @@
    Либо из терминала: `.\venv\Scripts\python.exe -m dicto` (диагностика: `.\venv\Scripts\python.exe -m dicto --check`).
 
 Для старых ярлыков сохранены тонкие обёртки запуска `whisper-dictate.py` и `whisper-transcribe.py`.
+
+## Быстрый старт (macOS — Beta)
+
+1. Установите Python 3.10+ с поддержкой Tk (например, `brew install python@3.12 python-tk@3.12`) и скачайте репозиторий:
+   ```bash
+   git clone https://github.com/JoeSvendsen/dicto.git
+   cd dicto
+   chmod +x install.sh start_dicto.sh
+   ```
+2. Запустите установщик (с флагом `--build-tinyasr`, если установлен Rust, либо положите готовый `libtinyasr.dylib` в `models/tinyasr/`):
+   ```bash
+   ./install.sh --build-tinyasr
+   ```
+   *(Готовые сборки `libtinyasr.dylib` под Apple Silicon `arm64` и Intel `x86_64` также собираются автоматически через GitHub Actions `.github/workflows/build-tinyasr-macos.yml`.)*
+3. Выдайте разрешения macOS в **Системные настройки → Конфиденциальность и безопасность**:
+   - **Микрофон** (для диктовки)
+   - **Универсальный доступ (Accessibility)** (для глобальных хоткеев и вставки `Cmd+V`)
+   - **Запись экрана** (опционально, для оптического фона Liquid Glass)
+4. Запустите Dicto:
+   ```bash
+   ./start_dicto.sh
+   ```
 
 ## Горячие клавиши
 

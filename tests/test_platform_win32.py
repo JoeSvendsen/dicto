@@ -78,7 +78,7 @@ def test_win32_play_cue_does_not_raise():
 
 def test_get_platform_non_win32_raises_not_implemented(monkeypatch):
     reset_platform_cache()
-    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "platform", "freebsd")
     try:
         with pytest.raises(NotImplementedError):
             get_platform()

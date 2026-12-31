@@ -31,6 +31,11 @@ def get_platform() -> PlatformAdapter:
 
         _cached_platform = Win32Platform()
         return _cached_platform
+    if sys.platform == "darwin":
+        from dicto.platform.macos import MacOSPlatform
+
+        _cached_platform = MacOSPlatform()
+        return _cached_platform
     raise NotImplementedError(
         f"Платформа '{sys.platform}' пока не поддерживается. "
         "Реализуйте dicto.platform.base.PlatformAdapter для этой ОС."

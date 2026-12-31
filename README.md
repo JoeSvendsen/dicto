@@ -1,6 +1,6 @@
 # Dicto
 
-Local-first voice dictation, voice editing, AI lookup, and media file transcription for Windows — works on **both CPU-only laptops and NVIDIA CUDA GPUs**.
+Local-first voice dictation, voice editing, AI lookup, and media file transcription for **Windows 10/11** and **macOS (Beta)** — works on **both CPU-only laptops and NVIDIA CUDA GPUs**.
 
 **[Русская версия (README.ru.md)](README.ru.md)**
 
@@ -72,6 +72,28 @@ Click the system tray icon to open the floating Liquid Glass Dashboard with real
    Or via CLI: `.\venv\Scripts\python.exe -m dicto` (self-check: `.\venv\Scripts\python.exe -m dicto --check`).
 
 Backward-compatible entry wrappers `whisper-dictate.py` and `whisper-transcribe.py` are preserved for existing shortcuts.
+
+## Quick Start (macOS — Beta)
+
+1. Install Python 3.10+ with Tk support (e.g. `brew install python@3.12 python-tk@3.12`) and clone the repo:
+   ```bash
+   git clone https://github.com/JoeSvendsen/dicto.git
+   cd dicto
+   chmod +x install.sh start_dicto.sh
+   ```
+2. Run the installer (add `--build-tinyasr` if you have Rust installed, or place a prebuilt `libtinyasr.dylib` into `models/tinyasr/`):
+   ```bash
+   ./install.sh --build-tinyasr
+   ```
+   *(Prebuilt `libtinyasr.dylib` for Apple Silicon `arm64` and Intel `x86_64` can also be built via the GitHub Actions workflow `.github/workflows/build-tinyasr-macos.yml`.)*
+3. Grant macOS permissions in **System Settings → Privacy & Security**:
+   - **Microphone** (for voice dictation)
+   - **Accessibility** (for global hotkeys & `Cmd+V` paste)
+   - **Screen Recording** (optional, for Liquid Glass backdrop)
+4. Start Dicto:
+   ```bash
+   ./start_dicto.sh
+   ```
 
 ## Hotkeys
 
