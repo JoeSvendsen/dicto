@@ -29,8 +29,9 @@ Click the system tray icon to open the floating Liquid Glass Dashboard with real
 ## Features
 
 - **Dictation (`Ctrl+Alt+D`):** Speak, release/stop, text appears in the active window with safe clipboard snapshot & restore and Focus Guard.
-- **Voice Edit (`Ctrl+Alt+F`):** Select any text and give a voice instruction (rewrite, fix tone, refactor) powered by a local SLM (Qwen 2.5).
+- **Voice Edit (`Ctrl+Alt+F`):** Select any text and give a voice instruction (rewrite, fix tone, refactor) powered by a local SLM (Qwen 2.5) or any Cloud / Custom API LLM.
 - **AI Lookup (`Ctrl+Alt+T`):** Select text and ask a question or request translation/summary in a floating Liquid Glass card (original clipboard is always restored).
+- **Cloud & Custom API Models (BYOK):** Connect any cloud or self-hosted LLM for post-processing, Voice Edit, and AI Lookup — built-in presets for **DeepSeek, GLM (Zhipu AI), Qwen (DashScope), Kimi (Moonshot), MiniMax, OpenRouter, Groq, OpenAI, Google Gemini, Anthropic Claude, xAI Grok**, plus **Custom (OpenAI-compatible)** for Ollama, LM Studio, vLLM, or any custom endpoint. Works even on CPU-only **Lite** machines without downloading local LLM weights.
 - **File Transcription:** Right-click audio/video files in Explorer or run `python whisper-transcribe.py <file>` to stream `.txt` and `.md` transcripts with timestamps (via local IPC when Dicto is running, or standalone).
 - **Two clean ASR engines:**
   - **TinyASR (default):** Ultra-light CPU engine (~41 MB total with Silero VAD, `en-ru-uk`). Instant startup, no GPU required.
@@ -94,13 +95,31 @@ Backward-compatible entry wrappers `whisper-dictate.py` and `whisper-transcribe.
    ./start_dicto.sh
    ```
 
+## Cloud & Custom API Models
+
+You can switch AI post-processing, **Voice Edit (`Ctrl+Alt+F`)**, and **AI Lookup (`Ctrl+Alt+T`)** between deterministic rules (`rules_only`), local offline Qwen 2.5 (`slm`), and **any Cloud or OpenAI-compatible API model (`cloud`)** — no GPU required.
+
+### How to open AI Model & Cloud API Settings
+- **From the Dashboard:** Click the AI model pill button (right next to the `TinyASR / Whisper` engine button, e.g. `● Qwen 2.5-1.5B`).
+- **From the System Tray:** Right-click the Dicto tray icon → **AI Model** → **Configure Cloud AI...**.
+
+![Dicto AI Model & Cloud API Settings](assets/llm-settings-preview.png)
+
+### Connecting any provider or custom model
+1. Select **Cloud model (API)** mode.
+2. Pick a built-in provider (**DeepSeek, GLM, Qwen, Kimi, MiniMax, OpenRouter, Groq, OpenAI, Google Gemini, Anthropic Claude, xAI Grok**) or **Custom (OpenAI-compatible)** (e.g. Ollama, LM Studio, vLLM, or any proxy).
+3. Choose a suggested model or type **any custom model ID**, set **Base URL** and **API Key** (optional for `Custom` local servers).
+4. Click **Test Connection**, then **Save & Enable**. Once configured, your cloud providers also appear in the tray quick-switcher menu.
+
+> API keys are stored locally in `config.json` (listed in `.gitignore` and never committed).
+
 ## Hotkeys
 
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl+Alt+D` | Start / stop dictation |
-| `Ctrl+Alt+F` | Voice Edit selected text (requires SLM enabled) |
-| `Ctrl+Alt+T` | AI Lookup floating card (requires SLM enabled) |
+| `Ctrl+Alt+F` | Voice Edit selected text (requires local SLM or Cloud API enabled) |
+| `Ctrl+Alt+T` | AI Lookup floating card (requires local SLM or Cloud API enabled) |
 
 Left-click or right-click the system tray icon to switch between **TinyASR** and **Whisper (`large-v3-turbo`)**, toggle **Calm Mode**, open logs, restart, or quit cleanly.
 
@@ -116,7 +135,8 @@ Key options:
 - `text_rules.spoken_punctuation`: custom regex-to-character map (invalid regexes are logged and skipped safely)
 - `text_rules.word_corrections` / `text_rules.project_terms`: your personal vocabulary (kept empty in `config.example.json`)
 - `text_rules.hallucination_phrases`: filtered phantom phrases
-- `post_processor.mode`: `"rules_only"` (Lite) or `"slm"` (Full)
+- `post_processor.mode`: `"rules_only"` (Lite), `"slm"` (local Qwen 2.5), or `"cloud"` (Cloud / Custom API)
+- `post_processor.cloud`: active `provider`, timeouts, and per-provider `api_key`, `model`, and `base_url` settings (editable from the GUI)
 - `post_processor.n_threads`: `null` (auto: half of CPU cores, no hardcoded cap of 4)
 - `post_processor.system_prompt`: custom prompt (empty string uses neutral built-in prompt)
 
@@ -145,10 +165,10 @@ dicto/
 ├── app.py, constants.py, config.py, state.py, hardware.py, logging_setup.py
 ├── audio/        # capture (fade-out/padding, RMS), PyAV decode
 ├── asr/          # TinyAsrEngine, WhisperEngine (large-v3-turbo only), EngineManager
-├── postprocess/  # UTF-8 rules, neutral prompts, LlamaCppBackend, SmartPostProcessor
+├── postprocess/  # UTF-8 rules, neutral prompts, LlamaCppBackend, Cloud API backends, SmartPostProcessor
 ├── modes/        # Dictation, Voice Edit, AI Lookup (shared state-gate & clipboard safety)
 ├── transcribe/   # Streaming .txt/.md transcriber, IPC server, standalone CLI
-├── ui/           # Tray, overlay, FloatingCardWindow, DashboardWindow
+├── ui/           # Tray, overlay, FloatingCardWindow, DashboardWindow, LLMSettingsDialog
 └── platform/     # PlatformAdapter ABC, Win32Platform, Explorer context menu
 ```
 
@@ -160,7 +180,7 @@ Run tests:
 ## Troubleshooting
 
 - **Missing `tinyasr.dll`:** See the TinyASR section above; `setup_dicto.py` exits cleanly without leaving `.part` files and prints exact instructions.
-- **Voice Edit / AI Lookup says SLM disabled:** Enable `post_processor.mode: "slm"` and `"enabled": true` (or reinstall with `--profile full`).
+- **Voice Edit / AI Lookup says SLM disabled:** Open **AI Model & Cloud API Settings** (click the AI model pill in Dashboard or tray → **AI Model → Configure Cloud AI...**) and enable either **Local model (SLM)** or **Cloud model (API)** (or set `post_processor.mode` to `"slm"` / `"cloud"` in `config.json`).
 - **No GPU / CUDA errors:** Dicto automatically falls back to CPU (`int8` for Whisper, `n_gpu_layers=0` for Qwen 2.5). Verify with `python -m dicto --check`.
 
 ## License & Credits
