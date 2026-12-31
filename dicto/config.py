@@ -26,17 +26,13 @@ from dicto.constants import (
     TINYASR_SAMPLE_RATE,
 )
 
-from dicto.postprocess.cloud import (
-    CLOUD_PROVIDERS,
-    DEFAULT_CLOUD_ACTION_TIMEOUT_SEC,
-    DEFAULT_CLOUD_DICTATION_TIMEOUT_SEC,
-)
-
 logger = logging.getLogger("dicto.config")
 
 
 def default_cloud_providers_config() -> dict[str, dict[str, str]]:
     """Возвращает стартовую конфигурацию для всех поддерживаемых облачных провайдеров."""
+    from dicto.postprocess.cloud import CLOUD_PROVIDERS
+
     return {
         pid: {
             "api_key": "",
@@ -44,6 +40,21 @@ def default_cloud_providers_config() -> dict[str, dict[str, str]]:
             "base_url": spec.default_base_url,
         }
         for pid, spec in CLOUD_PROVIDERS.items()
+    }
+
+
+def _default_cloud_section() -> dict[str, Any]:
+    """Возвращает стартовую секцию post_processor.cloud (ленивый импорт для разрыва цикла)."""
+    from dicto.postprocess.cloud import (
+        DEFAULT_CLOUD_ACTION_TIMEOUT_SEC,
+        DEFAULT_CLOUD_DICTATION_TIMEOUT_SEC,
+    )
+
+    return {
+        "provider": "deepseek",
+        "timeout_sec": DEFAULT_CLOUD_DICTATION_TIMEOUT_SEC,
+        "action_timeout_sec": DEFAULT_CLOUD_ACTION_TIMEOUT_SEC,
+        "providers": default_cloud_providers_config(),
     }
 
 DEFAULT_SPOKEN_PUNCTUATION: dict[str, str] = {
@@ -126,12 +137,7 @@ def default_config() -> dict[str, Any]:
                 "max_tokens": 1024,
                 "default_action": "Переведи на русский язык",
             },
-            "cloud": {
-                "provider": "deepseek",
-                "timeout_sec": DEFAULT_CLOUD_DICTATION_TIMEOUT_SEC,
-                "action_timeout_sec": DEFAULT_CLOUD_ACTION_TIMEOUT_SEC,
-                "providers": default_cloud_providers_config(),
-            },
+            "cloud": _default_cloud_section(),
         },
         "ui": {
             "language": "auto",
@@ -287,12 +293,7 @@ def normalize_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
     cloud_cfg = merged["post_processor"].get("cloud")
     if not isinstance(cloud_cfg, dict):
         cloud_cfg = {}
-    cloud_defaults = {
-        "provider": "deepseek",
-        "timeout_sec": DEFAULT_CLOUD_DICTATION_TIMEOUT_SEC,
-        "action_timeout_sec": DEFAULT_CLOUD_ACTION_TIMEOUT_SEC,
-        "providers": default_cloud_providers_config(),
-    }
+    cloud_defaults = _default_cloud_section()
     cloud_merged = _deep_merge(cloud_defaults, cloud_cfg)
     raw_provider = str(cloud_merged.get("provider", "deepseek")).strip().lower()
     if not raw_provider:
