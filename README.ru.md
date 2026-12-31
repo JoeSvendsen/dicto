@@ -52,7 +52,7 @@
 
 1. Скачайте репозиторий (нужен **Python 3.10+**):
    ```powershell
-   git clone <url-вашего-репозитория> dicto
+   git clone https://github.com/JoeSvendsen/dicto.git
    cd dicto
    ```
 2. Запустите единый установщик:
@@ -101,23 +101,21 @@
 
 Папку хранения настроек и логов можно переопределить через `--data-dir <путь>` или переменную окружения `DICTO_DATA_DIR`.
 
-## Библиотека TinyASR (`tinyasr.dll`) и выпуск релизов
+## Библиотека TinyASR (`tinyasr.dll`) и релизы
 
-Библиотека собирается из [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) (Rust `c-api`). Веса (`en-ru-uk.tzf`, `silero_vad.onnx`) установщик скачивает автоматически.
+Библиотека собирается из [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) (Rust `c-api`). Готовая сборка `tinyasr.dll` для Windows x64 (из [релиза v2.0.0](https://github.com/JoeSvendsen/dicto/releases/tag/v2.0.0) с обязательной проверкой SHA-256) и веса (`en-ru-uk.tzf`, `silero_vad.onnx`) скачиваются автоматически при запуске `install.bat` — **устанавливать Rust и MSVC не нужно**.
 
-Для пользователей без Rust/MSVC:
-1. Положите готовую x64-сборку `tinyasr.dll` в `models/tinyasr/tinyasr.dll`, **или**
-2. Передайте проверенный адрес и контрольную сумму:
+Дополнительные варианты:
+1. Положить собственную x64-сборку `tinyasr.dll` в `models/tinyasr/tinyasr.dll`, **или**
+2. Передать свой проверенный адрес и контрольную сумму:
    ```powershell
    python setup_dicto.py --tinyasr-url <URL> --tinyasr-sha256 <SHA256>
    ```
    Загрузка без проверки SHA-256 запрещена, если не указан флаг `--allow-unverified-dll`.
-3. Если установлены Rust + MSVC + Git, можно собрать локально:
+3. Или собрать локально (если установлены Rust + MSVC + Git):
    ```powershell
    python setup_dicto.py --build-tinyasr
    ```
-
-**Как подготовить публичный релиз на GitHub:** соберите `tinyasr.dll` командой `cargo rustc --release --features c-api --lib --crate-type cdylib`, вычислите `Get-FileHash tinyasr.dll -Algorithm SHA256`, приложите файл к релизу и укажите ссылку + SHA-256 в описании.
 
 ## Архитектура
 

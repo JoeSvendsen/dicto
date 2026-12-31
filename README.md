@@ -52,7 +52,7 @@ Click the system tray icon to open the floating Liquid Glass Dashboard with real
 
 1. Clone or download this repository (requires **Python 3.10+**):
    ```powershell
-   git clone <your-repo-url> dicto
+   git clone https://github.com/JoeSvendsen/dicto.git
    cd dicto
    ```
 2. Run the unified installer:
@@ -103,21 +103,19 @@ Override the config/logs directory with `--data-dir <path>` or `DICTO_DATA_DIR`.
 
 ## TinyASR Binary (`tinyasr.dll`) & Release Notes
 
-`tinyasr.dll` is built from [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) (Rust `c-api`). Weights (`en-ru-uk.tzf`, `silero_vad.onnx`) are downloaded automatically.
+`tinyasr.dll` is built from [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) (Rust `c-api`). Both the prebuilt Windows x64 `tinyasr.dll` (from [Release v2.0.0](https://github.com/JoeSvendsen/dicto/releases/tag/v2.0.0), verified by SHA-256) and weights (`en-ru-uk.tzf`, `silero_vad.onnx`) are downloaded automatically by `install.bat` — **no Rust or MSVC required**.
 
-For end users without Rust/MSVC:
-1. Place prebuilt x64 `tinyasr.dll` into `models/tinyasr/tinyasr.dll`, **or**
-2. Pass a verified release URL:
+Manual / custom options:
+1. Place your own x64 `tinyasr.dll` into `models/tinyasr/tinyasr.dll`, **or**
+2. Pass a custom verified URL:
    ```powershell
    python setup_dicto.py --tinyasr-url <URL> --tinyasr-sha256 <SHA256>
    ```
    Unverified downloads are rejected unless `--allow-unverified-dll` is explicitly passed.
-3. If you have Rust + MSVC + Git installed, build from source:
+3. Or build from source if you have Rust + MSVC + Git:
    ```powershell
    python setup_dicto.py --build-tinyasr
    ```
-
-**Publishing a GitHub Release:** Build `tinyasr.dll` (`cargo rustc --release --features c-api --lib --crate-type cdylib`), compute `Get-FileHash tinyasr.dll -Algorithm SHA256`, upload the DLL as a release asset, and share the URL + SHA-256 hash.
 
 ## Architecture
 

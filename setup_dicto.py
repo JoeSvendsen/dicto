@@ -39,6 +39,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 
 TINYASR_REPO_URL = "https://github.com/dkaraush/tinyasr"
 TINYASR_WEIGHTS_GZ_URL = "https://github.com/dkaraush/tinyasr/releases/latest/download/en-ru-uk.tzf.gz"
+DEFAULT_TINYASR_DLL_URL = "https://github.com/JoeSvendsen/dicto/releases/download/v2.0.0/tinyasr.dll"
+DEFAULT_TINYASR_DLL_SHA256 = "4d9da84fd71ac86b30e3893e5f4afdf160f2c4f354f026f7efbdf687335c838b"
 SILERO_VAD_URL = "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
 LLAMA_CPP_CU124_INDEX = "https://abetlen.github.io/llama-cpp-python/whl/cu124"
 
@@ -225,6 +227,9 @@ def ensure_tinyasr_dll(
 
     url = tinyasr_url or os.environ.get("DICTO_TINYASR_DLL_URL", "").strip() or None
     sha = tinyasr_sha256 or os.environ.get("DICTO_TINYASR_DLL_SHA256", "").strip() or None
+    if not url and not build_tinyasr and DEFAULT_TINYASR_DLL_URL and DEFAULT_TINYASR_DLL_SHA256:
+        url = DEFAULT_TINYASR_DLL_URL
+        sha = DEFAULT_TINYASR_DLL_SHA256
 
     if url:
         if not sha and not allow_unverified_dll:

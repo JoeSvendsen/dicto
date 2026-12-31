@@ -71,8 +71,9 @@ def test_tinyasr_dll_all_branches_and_sha256_verification(tmp_path):
     art_dir = tmp_path / "tinyasr"
     art_dir.mkdir()
 
-    # 1. Без URL и без build -> False + нет .part файлов
-    assert setup_dicto.ensure_tinyasr_dll(art_dir) is False
+    # 1. Без URL (при отключённом default release) и без build -> False + нет .part файлов
+    with patch.object(setup_dicto, "DEFAULT_TINYASR_DLL_URL", ""):
+        assert setup_dicto.ensure_tinyasr_dll(art_dir) is False
     assert not list(art_dir.glob("*.part"))
 
     # 2. Ручной URL без SHA-256 и без --allow-unverified-dll -> отказ
@@ -127,7 +128,10 @@ def test_tinyasr_dll_all_branches_and_sha256_verification(tmp_path):
 
 
 def test_main_lite_returns_nonzero_when_tinyasr_dll_missing(tmp_path):
-    with patch.object(setup_dicto, "probe_nvidia_smi", return_value=None):
+    with (
+        patch.object(setup_dicto, "probe_nvidia_smi", return_value=None),
+        patch.object(setup_dicto, "DEFAULT_TINYASR_DLL_URL", ""),
+    ):
         rc = setup_dicto.main([
             "--profile", "lite",
             "--skip-pip",
