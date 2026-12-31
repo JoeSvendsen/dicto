@@ -12,14 +12,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
-            arch: arm64
-          - os: macos-13
-            arch: x86_64
-    runs-on: ${{ matrix.os }}
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    runs-on: macos-latest
     steps:
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain (${{ matrix.target }})
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Clone dkaraush/tinyasr
         run: git clone --depth 1 https://github.com/dkaraush/tinyasr.git tinyasr-src
@@ -27,8 +29,8 @@ jobs:
       - name: Build libtinyasr.dylib (${{ matrix.arch }})
         working-directory: tinyasr-src
         run: |
-          cargo rustc --release --features c-api --lib --crate-type cdylib
-          cp target/release/libtinyasr.dylib "../libtinyasr-macos-${{ matrix.arch }}.dylib"
+          cargo rustc --release --target ${{ matrix.target }} --features c-api --lib --crate-type cdylib
+          cp "target/${{ matrix.target }}/release/libtinyasr.dylib" "../libtinyasr-macos-${{ matrix.arch }}.dylib"
           shasum -a 256 "../libtinyasr-macos-${{ matrix.arch }}.dylib" | tee "../libtinyasr-macos-${{ matrix.arch }}.dylib.sha256"
 
       - name: Upload macOS TinyASR artifact
