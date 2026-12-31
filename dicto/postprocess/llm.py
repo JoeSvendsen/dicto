@@ -53,7 +53,14 @@ class BaseLLMBackend(ABC):
         pass
 
     @abstractmethod
-    def generate(self, prompt: str, max_tokens: int = 2048, temperature: float = 0.1) -> str:
+    def generate(
+        self,
+        prompt: str,
+        max_tokens: int = 2048,
+        temperature: float = 0.1,
+        system_prompt: Optional[str] = None,
+        timeout_sec: Optional[float] = None,
+    ) -> str:
         pass
 
     @abstractmethod
@@ -144,6 +151,8 @@ class LlamaCppBackend(BaseLLMBackend):
         top_k: int = 20,
         top_p: float = 0.9,
         repeat_penalty: float = 1.02,
+        system_prompt: Optional[str] = None,
+        timeout_sec: Optional[float] = None,
     ) -> str:
         if not self._loaded or self._llm is None:
             raise RuntimeError("Бэкенд не инициализирован.")
@@ -174,6 +183,17 @@ class LlamaCppBackend(BaseLLMBackend):
             self._llm = None
         self._loaded = False
         gc.collect()
+        import sys
+
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
+            try:
+                if torch_mod.cuda.is_available():
+                    torch_mod.cuda.empty_cache()
+                    if hasattr(torch_mod.cuda, "ipc_collect"):
+                        torch_mod.cuda.ipc_collect()
+            except Exception:
+                pass
 
     @property
     def is_loaded(self) -> bool:

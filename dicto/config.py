@@ -26,7 +26,25 @@ from dicto.constants import (
     TINYASR_SAMPLE_RATE,
 )
 
+from dicto.postprocess.cloud import (
+    CLOUD_PROVIDERS,
+    DEFAULT_CLOUD_ACTION_TIMEOUT_SEC,
+    DEFAULT_CLOUD_DICTATION_TIMEOUT_SEC,
+)
+
 logger = logging.getLogger("dicto.config")
+
+
+def default_cloud_providers_config() -> dict[str, dict[str, str]]:
+    """Возвращает стартовую конфигурацию для всех поддерживаемых облачных провайдеров."""
+    return {
+        pid: {
+            "api_key": "",
+            "model": spec.default_model,
+            "base_url": spec.default_base_url,
+        }
+        for pid, spec in CLOUD_PROVIDERS.items()
+    }
 
 DEFAULT_SPOKEN_PUNCTUATION: dict[str, str] = {
     r"[\s,]*(?:двоеточие)[\s,]*": ": ",
@@ -107,6 +125,12 @@ def default_config() -> dict[str, Any]:
             "ai_lookup": {
                 "max_tokens": 1024,
                 "default_action": "Переведи на русский язык",
+            },
+            "cloud": {
+                "provider": "deepseek",
+                "timeout_sec": DEFAULT_CLOUD_DICTATION_TIMEOUT_SEC,
+                "action_timeout_sec": DEFAULT_CLOUD_ACTION_TIMEOUT_SEC,
+                "providers": default_cloud_providers_config(),
             },
         },
         "ui": {
@@ -252,10 +276,29 @@ def normalize_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
 
     # Validate mode
     pp_mode = str(merged["post_processor"].get("mode", "rules_only")).strip().lower()
-    if pp_mode not in ("rules_only", "slm"):
+    if pp_mode not in ("rules_only", "slm", "cloud"):
         logger.warning("Неизвестный post_processor.mode='%s'; используется 'rules_only'.", pp_mode)
         pp_mode = "rules_only"
     merged["post_processor"]["mode"] = pp_mode
+    if pp_mode == "cloud":
+        merged["post_processor"]["enabled"] = True
+
+    # Нормализация секции cloud
+    cloud_cfg = merged["post_processor"].get("cloud")
+    if not isinstance(cloud_cfg, dict):
+        cloud_cfg = {}
+    cloud_defaults = {
+        "provider": "deepseek",
+        "timeout_sec": DEFAULT_CLOUD_DICTATION_TIMEOUT_SEC,
+        "action_timeout_sec": DEFAULT_CLOUD_ACTION_TIMEOUT_SEC,
+        "providers": default_cloud_providers_config(),
+    }
+    cloud_merged = _deep_merge(cloud_defaults, cloud_cfg)
+    raw_provider = str(cloud_merged.get("provider", "deepseek")).strip().lower()
+    if not raw_provider:
+        raw_provider = "deepseek"
+    cloud_merged["provider"] = raw_provider
+    merged["post_processor"]["cloud"] = cloud_merged
 
     # Pre-validate text_rules regexes (warning only, preserve raw dict)
     tr = merged.get("text_rules", {})

@@ -70,6 +70,73 @@
     "ai_lookup": {
       "max_tokens": 1024,
       "default_action": "Переведи на русский язык"
+    },
+    "cloud": {
+      "provider": "deepseek",
+      "timeout_sec": 8.0,
+      "action_timeout_sec": 20.0,
+      "providers": {
+        "deepseek": {
+          "api_key": "",
+          "model": "deepseek-chat",
+          "base_url": "https://api.deepseek.com/v1"
+        },
+        "glm": {
+          "api_key": "",
+          "model": "glm-4.5-flash",
+          "base_url": "https://open.bigmodel.cn/api/paas/v4"
+        },
+        "qwen": {
+          "api_key": "",
+          "model": "qwen-plus",
+          "base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+        },
+        "kimi": {
+          "api_key": "",
+          "model": "kimi-k2-0711-preview",
+          "base_url": "https://api.moonshot.ai/v1"
+        },
+        "minimax": {
+          "api_key": "",
+          "model": "MiniMax-M1",
+          "base_url": "https://api.minimax.io/v1"
+        },
+        "openrouter": {
+          "api_key": "",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "base_url": "https://openrouter.ai/api/v1"
+        },
+        "groq": {
+          "api_key": "",
+          "model": "llama-3.3-70b-versatile",
+          "base_url": "https://api.groq.com/openai/v1"
+        },
+        "openai": {
+          "api_key": "",
+          "model": "gpt-4o-mini",
+          "base_url": "https://api.openai.com/v1"
+        },
+        "gemini": {
+          "api_key": "",
+          "model": "gemini-2.5-flash",
+          "base_url": "https://generativelanguage.googleapis.com/v1beta"
+        },
+        "claude": {
+          "api_key": "",
+          "model": "claude-3-5-haiku-latest",
+          "base_url": "https://api.anthropic.com/v1"
+        },
+        "grok": {
+          "api_key": "",
+          "model": "grok-3-mini-fast",
+          "base_url": "https://api.x.ai/v1"
+        },
+        "custom": {
+          "api_key": "",
+          "model": "qwen2.5:7b",
+          "base_url": "http://localhost:11434/v1"
+        }
+      }
     }
   },
   "ui": {

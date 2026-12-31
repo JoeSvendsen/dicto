@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from PIL import Image, ImageDraw
 
@@ -45,8 +45,12 @@ def build_tray_menu(
     on_restart: Callable[[], None],
     on_quit: Callable[[], None],
     lang: str = "ru",
+    get_llm_info: Optional[Callable[[], dict[str, Any]]] = None,
+    get_configured_cloud_providers: Optional[Callable[[], list[tuple[str, str]]]] = None,
+    on_select_llm_preset: Optional[Callable[[str, str], None]] = None,
+    on_open_llm_settings: Optional[Callable[[], None]] = None,
 ):
-    """Формирует меню pystray с синхронным выбором ASR-движка."""
+    """Формирует меню pystray с выбором ASR-движка и модели ИИ."""
     import pystray
 
     def _make_select_action(engine_id: str) -> Callable:
@@ -69,17 +73,96 @@ def build_tray_menu(
         for eng_id, label in available_engine_items(lang=lang)
     ]
 
-    return pystray.Menu(
+    menu_items: list[Any] = [
         pystray.MenuItem(t("tray_panel", lang), lambda _icon, _item: on_open_dashboard(), default=True),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(t("tray_asr_menu", lang), pystray.Menu(*engine_items)),
-        pystray.MenuItem(
-            t("tray_calm_mode", lang),
-            lambda _icon, _item: on_toggle_calm(),
-            checked=lambda _item: bool(get_calm_mode()),
-        ),
-        pystray.MenuItem(t("tray_open_logs", lang), lambda _icon, _item: on_open_logs()),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem(t("tray_restart", lang), lambda _icon, _item: on_restart()),
-        pystray.MenuItem(t("tray_quit", lang), lambda _icon, _item: on_quit()),
+    ]
+
+    if on_select_llm_preset is not None or on_open_llm_settings is not None:
+        llm_items: list[Any] = []
+
+        if on_select_llm_preset is not None:
+            def _make_llm_action(mode: str, target: str) -> Callable:
+                def _act(_icon, _item) -> None:
+                    on_select_llm_preset(mode, target)
+                return _act
+
+            def _make_llm_checked(mode: str, target: str) -> Callable:
+                def _chk(_item) -> bool:
+                    info = get_llm_info() if get_llm_info is not None else {}
+                    cur_mode = str(info.get("mode", "rules_only"))
+                    if mode == "rules_only":
+                        return cur_mode == "rules_only" or not bool(info.get("enabled", False))
+                    if mode == "slm":
+                        return cur_mode == "slm" and str(info.get("model", "")).lower() == target.lower()
+                    if mode == "cloud":
+                        return cur_mode == "cloud" and str(info.get("provider", "")).lower() == target.lower()
+                    return False
+                return _chk
+
+            llm_items.append(
+                pystray.MenuItem(
+                    t("tray_llm_rules_only", lang),
+                    _make_llm_action("rules_only", ""),
+                    checked=_make_llm_checked("rules_only", ""),
+                    radio=True,
+                )
+            )
+            llm_items.append(
+                pystray.MenuItem(
+                    "Qwen 2.5-1.5B (Local)",
+                    _make_llm_action("slm", "qwen2.5-1.5b"),
+                    checked=_make_llm_checked("slm", "qwen2.5-1.5b"),
+                    radio=True,
+                )
+            )
+            llm_items.append(
+                pystray.MenuItem(
+                    "Qwen 2.5-0.5B (Local)",
+                    _make_llm_action("slm", "qwen2.5-0.5b"),
+                    checked=_make_llm_checked("slm", "qwen2.5-0.5b"),
+                    radio=True,
+                )
+            )
+
+            cloud_list = get_configured_cloud_providers() if get_configured_cloud_providers is not None else []
+            if cloud_list:
+                llm_items.append(pystray.Menu.SEPARATOR)
+                for pid, plabel in cloud_list:
+                    llm_items.append(
+                        pystray.MenuItem(
+                            plabel,
+                            _make_llm_action("cloud", pid),
+                            checked=_make_llm_checked("cloud", pid),
+                            radio=True,
+                        )
+                    )
+
+        if on_open_llm_settings is not None:
+            if llm_items:
+                llm_items.append(pystray.Menu.SEPARATOR)
+            llm_items.append(
+                pystray.MenuItem(
+                    t("tray_llm_settings", lang),
+                    lambda _icon, _item: on_open_llm_settings(),
+                )
+            )
+
+        menu_items.append(pystray.MenuItem(t("tray_llm_menu", lang), pystray.Menu(*llm_items)))
+
+    menu_items.extend(
+        [
+            pystray.MenuItem(
+                t("tray_calm_mode", lang),
+                lambda _icon, _item: on_toggle_calm(),
+                checked=lambda _item: bool(get_calm_mode()),
+            ),
+            pystray.MenuItem(t("tray_open_logs", lang), lambda _icon, _item: on_open_logs()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(t("tray_restart", lang), lambda _icon, _item: on_restart()),
+            pystray.MenuItem(t("tray_quit", lang), lambda _icon, _item: on_quit()),
+        ]
     )
+
+    return pystray.Menu(*menu_items)

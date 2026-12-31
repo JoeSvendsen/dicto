@@ -320,6 +320,7 @@ class DashboardWindow:
         get_slm_info: Optional[Callable[[], dict[str, Any]]] = None,
         is_switching_engine: Optional[Callable[[], bool]] = None,
         on_toggle_slm: Optional[Callable[[], None]] = None,
+        on_open_llm_settings: Optional[Callable[[], None]] = None,
         on_restart: Optional[Callable[[], None]] = None,
         get_vocabulary_count: Optional[Callable[[], int]] = None,
         on_add_vocabulary_term: Optional[Callable[[str], int]] = None,
@@ -340,6 +341,7 @@ class DashboardWindow:
         self._get_slm_info = get_slm_info
         self._is_switching_engine = is_switching_engine
         self._on_toggle_slm = on_toggle_slm
+        self._on_open_llm_settings = on_open_llm_settings
         self._on_restart = on_restart
         self._get_vocabulary_count = get_vocabulary_count
         self._on_add_vocabulary_term = on_add_vocabulary_term
@@ -689,22 +691,34 @@ class DashboardWindow:
         switching = bool(self._is_switching_engine()) if self._is_switching_engine else False
         eng_ui = _build_engine_ui_state(active, switching, lang=lang)
 
-        slm_info = self._get_slm_info() if self._get_slm_info is not None else {"enabled": False, "model": "rules_only"}
+        slm_info = self._get_slm_info() if self._get_slm_info is not None else {"enabled": False, "mode": "rules_only", "model": "rules_only"}
+        slm_mode = str(slm_info.get("mode", "slm" if slm_info.get("enabled") else "rules_only")).lower()
         slm_enabled = bool(slm_info.get("enabled", False))
-        slm_model = str(slm_info.get("model", "qwen2.5-1.5b")).lower()
-        if slm_enabled:
-            is_15b = "1.5b" in slm_model
-            slm_text = "● Qwen 2.5-1.5B (⇄ 0.5B)" if is_15b else "● Qwen 2.5-0.5B (⇄ 1.5B)"
+        slm_model = str(slm_info.get("model", "qwen2.5-1.5b"))
+        if slm_mode == "cloud" and slm_enabled:
+            prov_label = str(slm_info.get("provider_name") or slm_info.get("provider") or "Cloud").split("(")[0].strip()
+            short_model = slm_model.split("/")[-1]
+            raw_lbl = f"☁ {prov_label} • {short_model}"
+            slm_text = raw_lbl if len(raw_lbl) <= 24 else (raw_lbl[:23] + "…")
+            slm_fg = self.ACCENT
+            slm_rgba = (12, 42, 66, 145)
+            slm_outline = (56, 189, 248, 110)
+            can_click_slm = self._on_open_llm_settings is not None or self._on_toggle_slm is not None
+        elif slm_enabled:
+            is_15b = "1.5b" in slm_model.lower()
+            slm_text = "● Qwen 2.5-1.5B" if is_15b else "● Qwen 2.5-0.5B"
+            if self._on_open_llm_settings is None:
+                slm_text = "● Qwen 2.5-1.5B (⇄ 0.5B)" if is_15b else "● Qwen 2.5-0.5B (⇄ 1.5B)"
             slm_fg = self.PURPLE
             slm_rgba = (44, 24, 72, 145)
             slm_outline = (192, 132, 252, 105)
-            can_toggle_slm = self._on_toggle_slm is not None
+            can_click_slm = self._on_open_llm_settings is not None or self._on_toggle_slm is not None
         else:
             slm_text = t("slm_disabled", lang)
             slm_fg = self.TEXT3
             slm_rgba = (22, 26, 44, 125)
             slm_outline = (148, 163, 184, 55)
-            can_toggle_slm = False
+            can_click_slm = self._on_open_llm_settings is not None
 
         gap_eng = px(8)
         half_w = (inner_w - gap_eng) // 2
@@ -1030,8 +1044,14 @@ class DashboardWindow:
                 cv.tag_bind(tag, "<Leave>", lambda _e, i=tid, c=fg: (cv.itemconfigure(i, fill=c), cv.configure(cursor="")))
 
         asr_cmd = (lambda tgt=eng_ui["asr_target"]: (self._on_select_engine(tgt), self.close())) if eng_ui["asr_target"] else None
+        if self._on_open_llm_settings is not None and can_click_slm:
+            slm_cmd: Optional[Callable[[], None]] = lambda: (self.close(), self._on_open_llm_settings())
+        elif can_click_slm and self._on_toggle_slm is not None:
+            slm_cmd = self._on_toggle_slm
+        else:
+            slm_cmd = None
         _bind_canvas_button(asr_box, eng_ui["asr_text"], eng_ui["asr_fg"], asr_cmd, "btn_asr")
-        _bind_canvas_button(slm_box, slm_text, slm_fg, self._on_toggle_slm if can_toggle_slm else None, "btn_slm")
+        _bind_canvas_button(slm_box, slm_text, slm_fg, slm_cmd, "btn_slm")
 
         # -- Личный словарь --
         if has_vocab and self._on_add_vocabulary_term is not None:

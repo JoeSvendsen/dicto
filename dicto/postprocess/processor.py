@@ -1,4 +1,4 @@
-"""Оркестратор постобработки SmartPostProcessor (rules_only | slm, CPU/GPU, VRAM Guard)."""
+"""Оркестратор постобработки SmartPostProcessor (rules_only | slm | cloud, CPU/GPU, VRAM Guard)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,13 @@ from typing import Any, Optional, Set
 
 from dicto.hardware import get_free_vram_mb as _hw_get_free_vram_mb
 from dicto.hardware import resolve_slm_gpu_layers
+from dicto.postprocess.cloud import (
+    DEFAULT_CLOUD_ACTION_TIMEOUT_SEC,
+    DEFAULT_CLOUD_DICTATION_TIMEOUT_SEC,
+    BaseCloudBackend,
+    create_cloud_backend,
+    get_provider_spec,
+)
 from dicto.postprocess.llm import (
     DEFAULT_MODEL_DIR,
     MODEL_REGISTRY,
@@ -73,13 +80,19 @@ class SmartPostProcessor:
     ):
         self.backend = backend
         self.model_path = model_path
-        self.mode = mode if mode in ("rules_only", "slm") else "slm"
-        self.enabled = enabled if self.mode == "slm" else False
+        self.mode = mode if mode in ("rules_only", "slm", "cloud") else "slm"
+        self.enabled = enabled if self.mode in ("slm", "cloud") else False
         self.timeout_sec = timeout_sec
         self.n_ctx = n_ctx
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.config = config or {}
+        cloud_cfg = self.config.get("cloud") if isinstance(self.config.get("cloud"), dict) else {}
+        self.cloud_timeout_sec = float(cloud_cfg.get("timeout_sec", DEFAULT_CLOUD_DICTATION_TIMEOUT_SEC))
+        self.cloud_action_timeout_sec = float(cloud_cfg.get("action_timeout_sec", DEFAULT_CLOUD_ACTION_TIMEOUT_SEC))
+        self.active_provider: Optional[str] = (
+            str(cloud_cfg.get("provider", "")).strip().lower() if self.mode == "cloud" else None
+        )
         cfg_prompt = self.config.get("system_prompt")
         self._base_system_prompt = system_prompt or (cfg_prompt if cfg_prompt else DEFAULT_SYSTEM_PROMPT)
         vocab = self.config.get("vocabulary")
@@ -101,6 +114,9 @@ class SmartPostProcessor:
         self._compiled_terms = compile_project_terms(self.config.get("project_terms"))
 
         self.active_model = self.config.get("model", "qwen2.5-1.5b")
+        if self.mode == "cloud" and isinstance(self.backend, BaseCloudBackend):
+            self.active_model = self.backend.model
+            self.active_provider = self.backend.provider_id
         self.active_path = resolve_model_path(self.model_path or self.config.get("model_path", "models/qwen2.5-1.5b-instruct-q4_k_m.gguf"))
         self.fallback_path = resolve_model_path(self.config.get("fallback_model_path", "models/qwen2.5-0.5b-instruct-q4_k_m.gguf"))
         self.effective_n_ctx = self.n_ctx
@@ -141,9 +157,61 @@ class SmartPostProcessor:
             # Совместимость со сторонними простыми mock-бэкендами без **kwargs
             return self.backend.load(model_path, n_ctx=n_ctx)
 
+    @property
+    def is_cloud_active(self) -> bool:
+        return bool(self.mode == "cloud" and getattr(self.backend, "is_cloud", False))
+
+    def get_status_info(self) -> dict[str, Any]:
+        """Возвращает текущее состояние активного ИИ-движка для UI."""
+        if self.mode == "cloud":
+            pid = self.active_provider or str(self.config.get("cloud", {}).get("provider", "deepseek"))
+            spec = get_provider_spec(pid)
+            return {
+                "mode": "cloud",
+                "enabled": bool(self.enabled),
+                "ready": bool(self.is_ready),
+                "model": str(self.active_model or spec.default_model),
+                "provider": pid,
+                "provider_name": spec.name,
+                "is_cloud": True,
+            }
+        if self.mode == "slm" and self.enabled:
+            return {
+                "mode": "slm",
+                "enabled": True,
+                "ready": bool(self.is_ready),
+                "model": str(self.active_model or "qwen2.5-1.5b"),
+                "provider": "local",
+                "provider_name": "Local",
+                "is_cloud": False,
+            }
+        return {
+            "mode": "rules_only",
+            "enabled": False,
+            "ready": False,
+            "model": "rules_only",
+            "provider": None,
+            "provider_name": "",
+            "is_cloud": False,
+        }
+
     def initialize(self) -> bool:
         if self.mode == "rules_only" or self.backend is None:
             logger.info("SmartPostProcessor работает в режиме rules_only (SLM отключена).")
+            self._ready_event.clear()
+            return False
+
+        if self.mode == "cloud" or getattr(self.backend, "is_cloud", False):
+            logger.info("Инициализация облачного SmartPostProcessor (%s / %s)...", self.active_provider, self.active_model)
+            try:
+                ok = bool(self.backend.load())
+            except Exception as exc:
+                logger.error("Ошибка инициализации облачного бэкенда: %s", exc)
+                ok = False
+            if ok:
+                self._ready_event.set()
+                logger.info("Облачный SmartPostProcessor готов (%s / %s).", self.active_provider, self.active_model)
+                return True
             self._ready_event.clear()
             return False
 
@@ -263,7 +331,7 @@ class SmartPostProcessor:
         self.system_prompt = build_system_prompt(self._base_system_prompt, self.vocabulary)
         return True
 
-    def _build_prompt(self, raw_text: str, recent_context: Optional[list[str]] = None) -> str:
+    def _build_dictation_user_prompt(self, raw_text: str, recent_context: Optional[list[str]] = None) -> str:
         ctx_block = ""
         if recent_context:
             lines = "\n".join(f"- {p}" for p in recent_context if p and p.strip())
@@ -272,14 +340,38 @@ class SmartPostProcessor:
                     "Recent context (ONLY for topic and terminology, DO NOT repeat in output):\n"
                     f"{lines}\n\n"
                 )
+        return f'{ctx_block}Input: "{raw_text}"\nOutput:'
+
+    def _build_prompt(self, raw_text: str, recent_context: Optional[list[str]] = None) -> str:
+        user_body = self._build_dictation_user_prompt(raw_text, recent_context=recent_context)
         return (
             f"<|im_start|>system\n{self.system_prompt}<|im_end|>\n"
             f"<|im_start|>user\n"
-            f"{ctx_block}"
-            f'Input: "{raw_text}"\n'
-            f"Output:<|im_end|>\n"
+            f"{user_body}<|im_end|>\n"
             f"<|im_start|>assistant\n"
         )
+
+    def _generate_with_backend(
+        self,
+        *,
+        chatml_prompt: str,
+        user_prompt: str,
+        system_prompt: str,
+        max_tokens: int,
+        temperature: float,
+        cloud_timeout_sec: float,
+    ) -> str:
+        if self.backend is None:
+            raise RuntimeError("Бэкенд постобработки не инициализирован.")
+        if getattr(self.backend, "is_cloud", False):
+            return self.backend.generate(
+                user_prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                system_prompt=system_prompt,
+                timeout_sec=cloud_timeout_sec,
+            )
+        return self.backend.generate(chatml_prompt, max_tokens=max_tokens, temperature=temperature)
 
     def process(
         self,
@@ -305,12 +397,20 @@ class SmartPostProcessor:
             return self._apply_det_rules(raw_text)
 
         try:
-            if not self._check_vram_guard():
+            if not self.is_cloud_active and not self._check_vram_guard():
                 return self._apply_det_rules(raw_text)
 
+            user_prompt = self._build_dictation_user_prompt(text_clean, recent_context=recent_context)
             prompt = self._build_prompt(text_clean, recent_context=recent_context)
             effective_max_tokens = self.calculate_max_tokens(len(words))
-            candidate = self.backend.generate(prompt, max_tokens=effective_max_tokens, temperature=self.temperature)
+            candidate = self._generate_with_backend(
+                chatml_prompt=prompt,
+                user_prompt=user_prompt,
+                system_prompt=self.system_prompt,
+                max_tokens=effective_max_tokens,
+                temperature=self.temperature,
+                cloud_timeout_sec=self.cloud_timeout_sec,
+            )
             candidate = sanitize_dictation_response(candidate)
 
             if getattr(self.backend, "last_finish_reason", None) == "length":
@@ -362,7 +462,14 @@ class SmartPostProcessor:
                 f"<|im_start|>user\n{user_content}<|im_end|>\n"
                 f"<|im_start|>assistant\n"
             )
-            raw_result = self.backend.generate(prompt=prompt, max_tokens=max_tok, temperature=0.1)
+            raw_result = self._generate_with_backend(
+                chatml_prompt=prompt,
+                user_prompt=user_content,
+                system_prompt=TRANSFORMATION_SYSTEM_PROMPT,
+                max_tokens=max_tok,
+                temperature=0.1,
+                cloud_timeout_sec=self.cloud_action_timeout_sec,
+            )
             return sanitize_transformation_response(raw_result, selected_text)
         except Exception as e:
             logger.error("[VOICE-EDIT-ERROR] Ошибка трансформации SLM: %s.", e)
@@ -371,7 +478,109 @@ class SmartPostProcessor:
             self._infer_lock.release()
 
     def is_slm_available(self) -> bool:
-        return bool(self.mode == "slm" and self.enabled and self.is_ready and self.backend is not None and self.backend.is_loaded)
+        return bool(
+            self.mode in ("slm", "cloud")
+            and self.enabled
+            and self.is_ready
+            and self.backend is not None
+            and self.backend.is_loaded
+        )
+
+    def reconfigure(self, app_config: dict[str, Any]) -> tuple[bool, str]:
+        """Безопасная смена режима/модели на лету (Two-Phase Commit + Drain старого бэкенда)."""
+        pp_cfg = dict(app_config.get("post_processor", {})) if isinstance(app_config.get("post_processor"), dict) else {}
+        new_mode = str(pp_cfg.get("mode", "rules_only")).strip().lower()
+        if new_mode not in ("rules_only", "slm", "cloud"):
+            new_mode = "rules_only"
+
+        new_backend: Optional[BaseLLMBackend] = None
+        new_model = str(pp_cfg.get("model", "qwen2.5-1.5b"))
+        new_provider: Optional[str] = None
+        new_enabled = False
+        new_path = self.active_path
+        new_ctx = self.effective_n_ctx
+
+        cloud_cfg = pp_cfg.get("cloud") if isinstance(pp_cfg.get("cloud"), dict) else {}
+        new_cloud_timeout = float(cloud_cfg.get("timeout_sec", DEFAULT_CLOUD_DICTATION_TIMEOUT_SEC))
+        new_cloud_action_timeout = float(cloud_cfg.get("action_timeout_sec", DEFAULT_CLOUD_ACTION_TIMEOUT_SEC))
+
+        if new_mode == "cloud":
+            pid = str(cloud_cfg.get("provider", "deepseek")).strip().lower()
+            providers_map = cloud_cfg.get("providers") if isinstance(cloud_cfg.get("providers"), dict) else {}
+            pcfg = providers_map.get(pid) if isinstance(providers_map.get(pid), dict) else {}
+            candidate = create_cloud_backend(
+                pid,
+                api_key=str(pcfg.get("api_key", "")),
+                model=str(pcfg.get("model", "")),
+                base_url=str(pcfg.get("base_url", "")),
+                timeout_sec=new_cloud_timeout,
+            )
+            if not candidate.load():
+                return False, f"Не удалось активировать облачный провайдер {candidate.provider_name}: проверьте ключ, адрес и модель."
+            new_backend = candidate
+            new_model = candidate.model
+            new_provider = candidate.provider_id
+            new_enabled = True
+        elif new_mode == "slm":
+            candidate_local = LlamaCppBackend()
+            target_path = resolve_model_path(pp_cfg.get("model_path", "models/qwen2.5-1.5b-instruct-q4_k_m.gguf"))
+            n_gpu_layers = resolve_slm_gpu_layers(str(pp_cfg.get("device", self.device)))
+            meta = MODEL_REGISTRY.get(new_model, {})
+            eff_ctx = int(meta.get("n_ctx", self.n_ctx))
+            try:
+                ok = candidate_local.load(
+                    target_path,
+                    n_ctx=eff_ctx,
+                    n_gpu_layers=n_gpu_layers,
+                    repo_id=meta.get("repo_id"),
+                    filename=meta.get("filename"),
+                    n_threads=pp_cfg.get("n_threads", self.n_threads),
+                )
+            except Exception as exc:
+                logger.error("Ошибка загрузки локальной модели %s: %s", new_model, exc)
+                ok = False
+            if not ok:
+                return False, f"Не удалось загрузить локальную модель {new_model}."
+            new_backend = candidate_local
+            new_path = target_path
+            new_ctx = eff_ctx
+            new_enabled = True
+        else:
+            new_mode = "rules_only"
+            new_backend = None
+            new_enabled = False
+
+        # Фаза 2: дожидаемся завершения текущего инференса и атомарно переключаем ссылку
+        old_backend: Optional[BaseLLMBackend] = None
+        with self._infer_lock:
+            old_backend = self.backend
+            self.backend = new_backend
+            self.mode = new_mode
+            self.enabled = new_enabled
+            self.active_model = new_model
+            self.active_provider = new_provider
+            self.active_path = new_path
+            self.effective_n_ctx = new_ctx
+            self.cloud_timeout_sec = new_cloud_timeout
+            self.cloud_action_timeout_sec = new_cloud_action_timeout
+            self.config = pp_cfg
+            if new_enabled and new_backend is not None and new_backend.is_loaded:
+                self._ready_event.set()
+            else:
+                self._ready_event.clear()
+
+        if old_backend is not None and old_backend is not new_backend:
+            try:
+                old_backend.unload()
+            except Exception as exc:
+                logger.warning("Ошибка выгрузки предыдущего бэкенда LLM: %s", exc)
+
+        if new_mode == "cloud":
+            spec = get_provider_spec(new_provider or "custom")
+            return True, f"Активна облачная модель: {spec.name} ({new_model})"
+        if new_mode == "slm":
+            return True, f"Активна локальная модель: {new_model}"
+        return True, "ИИ-постобработка отключена (только правила)"
 
     def lookup(
         self,
@@ -401,7 +610,14 @@ class SmartPostProcessor:
                 f"<|im_start|>user\n{user_content}<|im_end|>\n"
                 f"<|im_start|>assistant\n"
             )
-            raw_result = self.backend.generate(prompt=prompt, max_tokens=max_tok, temperature=0.1)
+            raw_result = self._generate_with_backend(
+                chatml_prompt=prompt,
+                user_prompt=user_content,
+                system_prompt=LOOKUP_SYSTEM_PROMPT,
+                max_tokens=max_tok,
+                temperature=0.1,
+                cloud_timeout_sec=self.cloud_action_timeout_sec,
+            )
             return sanitize_lookup_response(raw_result)
         except Exception as e:
             logger.error("[AI-LOOKUP-ERROR] Ошибка инференса SLM: %s", e)
@@ -453,7 +669,20 @@ def create_post_processor(config: Optional[dict] = None) -> SmartPostProcessor:
     enabled = bool(sp_cfg.get("enabled", False))
     mode = str(sp_cfg.get("mode", "slm" if enabled else "rules_only")).strip().lower()
     backend: Optional[BaseLLMBackend] = None
-    if mode == "slm":
+    if mode == "cloud":
+        enabled = True
+        cloud_cfg = sp_cfg.get("cloud") if isinstance(sp_cfg.get("cloud"), dict) else {}
+        pid = str(cloud_cfg.get("provider", "deepseek")).strip().lower()
+        providers_map = cloud_cfg.get("providers") if isinstance(cloud_cfg.get("providers"), dict) else {}
+        pcfg = providers_map.get(pid) if isinstance(providers_map.get(pid), dict) else {}
+        backend = create_cloud_backend(
+            pid,
+            api_key=str(pcfg.get("api_key", "")),
+            model=str(pcfg.get("model", "")),
+            base_url=str(pcfg.get("base_url", "")),
+            timeout_sec=float(cloud_cfg.get("timeout_sec", DEFAULT_CLOUD_DICTATION_TIMEOUT_SEC)),
+        )
+    elif mode == "slm":
         backend = LlamaCppBackend()
 
     return SmartPostProcessor(

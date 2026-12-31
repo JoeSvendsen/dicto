@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import logging
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -42,11 +43,12 @@ from dicto.modes import (
     start_voice_edit,
 )
 from dicto.platform import PlatformAdapter, SoundCue, get_platform
-from dicto.postprocess import create_post_processor, filter_hallucinations
+from dicto.postprocess import CLOUD_PROVIDER_ORDER, CLOUD_PROVIDERS, create_post_processor, filter_hallucinations
 from dicto.state import AppState, DictationMode
 from dicto.transcribe.ipc_server import FileTranscriptionServer
 from dicto.ui.dashboard import DashboardWindow
 from dicto.ui.floating_card import FloatingCardWindow
+from dicto.ui.llm_settings import LLMSettingsDialog
 from dicto.ui.overlay import RecordingOverlay
 from dicto.ui.tray import build_tray_menu, create_status_icon
 
@@ -80,6 +82,7 @@ class DictoApp:
         self.tray_icon: Any = None
         self.overlay: Any = None
         self.floating_card: Optional[FloatingCardWindow] = None
+        self._llm_settings_dialog: Optional[LLMSettingsDialog] = None
         self._audio_stream: Any = None
         self._audio_lock = threading.Lock()
         self._audio_chunks: list[np.ndarray] = []
@@ -293,12 +296,117 @@ class DictoApp:
                 pass
 
     def _get_slm_info(self) -> dict[str, Any]:
+        if self.post_processor is not None and hasattr(self.post_processor, "get_status_info"):
+            return self.post_processor.get_status_info()
         pp_cfg = self.config.get("post_processor", {})
-        enabled = bool(pp_cfg.get("enabled", False)) and str(pp_cfg.get("mode", "rules_only")) != "rules_only"
+        mode = str(pp_cfg.get("mode", "rules_only")).strip().lower()
+        enabled = bool(pp_cfg.get("enabled", False)) and mode != "rules_only"
         return {
+            "mode": mode,
             "enabled": enabled,
             "model": str(pp_cfg.get("model", "qwen2.5-1.5b")),
+            "is_cloud": mode == "cloud",
         }
+
+    def _get_configured_cloud_providers(self) -> list[tuple[str, str]]:
+        """Возвращает список настроенных облачных провайдеров для быстрого выбора в трее."""
+        pp_cfg = self.config.get("post_processor", {})
+        cloud_cfg = pp_cfg.get("cloud", {}) if isinstance(pp_cfg.get("cloud"), dict) else {}
+        providers_map = cloud_cfg.get("providers", {}) if isinstance(cloud_cfg.get("providers"), dict) else {}
+        active_pid = str(cloud_cfg.get("provider", "")).strip().lower() if str(pp_cfg.get("mode", "")) == "cloud" else ""
+        items: list[tuple[str, str]] = []
+        for pid in CLOUD_PROVIDER_ORDER:
+            spec = CLOUD_PROVIDERS[pid]
+            pcfg = providers_map.get(pid, {}) if isinstance(providers_map.get(pid), dict) else {}
+            api_key = str(pcfg.get("api_key", "")).strip()
+            base_url = str(pcfg.get("base_url", "")).strip()
+            model = str(pcfg.get("model", "") or spec.default_model).strip()
+            is_configured = bool(api_key) or (pid == "custom" and bool(base_url) and pid == active_pid)
+            if is_configured or pid == active_pid:
+                short_name = spec.name.split("(")[0].strip()
+                items.append((pid, f"☁ {short_name} ({model})"))
+        return items
+
+    def _rebuild_tray_menu(self, lang: Optional[str] = None) -> None:
+        if self.tray_icon is None:
+            return
+        resolved = lang or self._get_ui_language()
+        try:
+            self.tray_icon.menu = build_tray_menu(
+                get_active_engine=lambda: self.state.active_engine_name,
+                get_calm_mode=lambda: bool(self.config.get("ui", {}).get("calm_mode", False)),
+                on_select_engine=self._on_select_engine,
+                on_toggle_calm=self._on_toggle_calm,
+                on_open_dashboard=lambda: self.overlay.request_dashboard_toggle() if self.overlay else None,
+                on_open_logs=self._on_open_logs,
+                on_restart=self._on_restart,
+                on_quit=self.shutdown,
+                lang=resolved,
+                get_llm_info=self._get_slm_info,
+                get_configured_cloud_providers=self._get_configured_cloud_providers,
+                on_select_llm_preset=self._on_select_llm_preset,
+                on_open_llm_settings=self._open_llm_settings,
+            )
+            self.tray_icon.update_menu()
+        except Exception:
+            pass
+
+    def _open_llm_settings(self) -> None:
+        def _show_dialog() -> None:
+            root = getattr(self.overlay, "root", None) if self.overlay is not None else None
+            if root is None:
+                return
+            if self._llm_settings_dialog is not None and self._llm_settings_dialog.is_visible:
+                self._llm_settings_dialog.show()
+                return
+            self._llm_settings_dialog = LLMSettingsDialog(
+                root,
+                post_processor_config=self.config.get("post_processor", {}),
+                on_apply=self._apply_llm_config,
+                lang=self._get_ui_language(),
+            )
+            self._llm_settings_dialog.show()
+
+        self._schedule_ui(_show_dialog)
+
+    def _apply_llm_config(
+        self,
+        new_pp_patch: dict[str, Any],
+        on_done: Optional[Callable[[bool, str], None]] = None,
+    ) -> None:
+        def _worker() -> None:
+            candidate_cfg = copy.deepcopy(self.config)
+            candidate_cfg["post_processor"] = copy.deepcopy(new_pp_patch)
+            ok, msg = self.post_processor.reconfigure(candidate_cfg)
+            if ok:
+                self.config["post_processor"] = copy.deepcopy(new_pp_patch)
+                save_config(self.data_dir, self.config, target_path=self.config_path)
+                self._rebuild_tray_menu()
+                self._notify(APP_NAME, msg)
+            else:
+                self._notify(APP_NAME, msg, "warning")
+            if on_done is not None:
+                on_done(ok, msg)
+
+        self._prune_bg_threads()
+        t = threading.Thread(target=_worker, daemon=True, name="dicto-llm-switch")
+        self._bg_threads.append(t)
+        t.start()
+
+    def _on_select_llm_preset(self, mode: str, target: str) -> None:
+        pp = copy.deepcopy(self.config.get("post_processor", {}))
+        pp["mode"] = mode
+        pp["enabled"] = mode in ("slm", "cloud")
+        if mode == "slm":
+            pp["model"] = target
+            pp["model_path"] = (
+                "models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+                if "0.5b" in target
+                else "models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+            )
+        elif mode == "cloud":
+            pp.setdefault("cloud", {})["provider"] = target
+        self._apply_llm_config(pp)
 
     def _get_ui_language(self) -> str:
         return resolve_ui_language(self.config.get("ui", {}).get("language", "auto"))
@@ -307,22 +415,7 @@ class DictoApp:
         resolved = resolve_ui_language(lang_code)
         self.config.setdefault("ui", {})["language"] = resolved
         save_config(self.data_dir, self.config, target_path=self.config_path)
-        if self.tray_icon is not None:
-            try:
-                self.tray_icon.menu = build_tray_menu(
-                    get_active_engine=lambda: self.state.active_engine_name,
-                    get_calm_mode=lambda: bool(self.config.get("ui", {}).get("calm_mode", False)),
-                    on_select_engine=self._on_select_engine,
-                    on_toggle_calm=self._on_toggle_calm,
-                    on_open_dashboard=lambda: self.overlay.request_dashboard_toggle() if self.overlay else None,
-                    on_open_logs=self._on_open_logs,
-                    on_restart=self._on_restart,
-                    on_quit=self.shutdown,
-                    lang=resolved,
-                )
-                self.tray_icon.update_menu()
-            except Exception:
-                pass
+        self._rebuild_tray_menu(lang=resolved)
 
     def _get_vocabulary_count(self) -> int:
         vocab = self.config.get("text_rules", {}).get("vocabulary", [])
@@ -541,6 +634,12 @@ class DictoApp:
             except Exception:
                 pass
 
+        if self._llm_settings_dialog is not None:
+            try:
+                self._llm_settings_dialog.close()
+            except Exception:
+                pass
+
         if self.overlay is not None:
             try:
                 self.overlay.stop()
@@ -620,6 +719,7 @@ class DictoApp:
                         get_slm_info=self._get_slm_info,
                         is_switching_engine=lambda: self.state.is_switching_engine,
                         on_toggle_slm=self._on_toggle_slm,
+                        on_open_llm_settings=self._open_llm_settings,
                         on_restart=self._on_restart,
                         get_vocabulary_count=self._get_vocabulary_count,
                         on_add_vocabulary_term=self._on_add_vocabulary_term,
@@ -650,6 +750,10 @@ class DictoApp:
                 on_restart=self._on_restart,
                 on_quit=self.shutdown,
                 lang=self._get_ui_language(),
+                get_llm_info=self._get_slm_info,
+                get_configured_cloud_providers=self._get_configured_cloud_providers,
+                on_select_llm_preset=self._on_select_llm_preset,
+                on_open_llm_settings=self._open_llm_settings,
             )
             self.tray_icon = pystray.Icon(APP_NAME, create_status_icon("#10b981"), APP_NAME, menu)
             # Левый клик по иконке трея открывает/закрывает Dashboard
